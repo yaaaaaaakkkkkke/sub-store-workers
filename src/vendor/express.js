@@ -58,13 +58,32 @@ export default function express({ substore: $ }) {
     // 空操作
     app.start = () => {};
 
+    // Match the encoded segments to an actual registered GET handler. Authorization
+    // and dispatch use this same match; decoded names are never parsed as paths.
+    app.matchShareRoute = (pathname) => {
+        const match = /^\/share\/(sub|col|file)\/([^/]+)(?:\/([^/]+))?\/?$/.exec(pathname);
+        if (!match) return null;
+        const [, type, name, target] = match;
+        const pattern = `/share/${type}/:name${target ? '/:target' : ''}`;
+        const handler = handlers.find((h) => h.method === 'GET' && h.pattern === pattern);
+        if (!handler) return null;
+        try {
+            const params = { name: decodeURIComponent(name) };
+            if (target) params.target = decodeURIComponent(target);
+            return { handler, params, type };
+        } catch (err) {
+            if (err instanceof URIError) return null;
+            throw err;
+        }
+    };
+
     /** 处理请求 */
-    app.handleRequest = async (request) => {
+    app.handleRequest = async (request, share) => {
         // CORS 预检已在 index.js 外层处理，此处直接进入路由
 
         const url = new URL(request.url);
         const method = request.method.toUpperCase();
-        const path = decodeURIComponent(url.pathname);
+        const path = share ? url.pathname : decodeURIComponent(url.pathname);
         const query = {};
         url.searchParams.forEach((value, key) => {
             query[key] = value;
@@ -105,6 +124,7 @@ export default function express({ substore: $ }) {
             headers,
             body,
             _parsedUrl: { pathname: path },
+            ...(share && { subStoreShareToken: share.token ?? null }),
         };
 
         // 构建 res 对象
@@ -166,7 +186,7 @@ export default function express({ substore: $ }) {
         const runMiddlewares = async (idx) => {
             if (idx >= middlewares.length) {
                 // 分发到路由
-                await dispatchRoute(method, path, query, req, res);
+                await dispatchRoute(method, path, req, res, share);
                 return;
             }
             const mw = middlewares[idx];
@@ -230,11 +250,33 @@ export default function express({ substore: $ }) {
     };
 
     // 匹配最优路由
-    async function dispatchRoute(method, path, query, req, res) {
+    async function dispatchRoute(method, path, req, res, share) {
+        const handler = share ? share.handler : findNonShareHandler(method, path);
+        if (!handler) return; // Unmatched routes get the standard 404.
+        req.params = share?.params ?? (extractPathParams(handler.pattern, path) || {});
+        req.route = { path: handler.pattern };
+        const cb = handler.callback;
+        try {
+            if (cb.constructor.name === 'AsyncFunction') {
+                await cb(req, res, () => {});
+            } else {
+                cb(req, res, () => {});
+            }
+        } catch (err) {
+            res.status(500).json({
+                status: 'failed',
+                message: `Internal Server Error: ${err.message || err}`,
+            });
+        }
+    }
+
+    function findNonShareHandler(method, path) {
         let handler = null;
         let longestMatchedPattern = 0;
 
         for (let i = 0; i < handlers.length; i++) {
+            // Share handlers are reachable only through the exact match above.
+            if (typeof handlers[i].pattern === 'string' && handlers[i].pattern.startsWith('/share/')) continue;
             if (
                 handlers[i].method === 'ALL' ||
                 method === handlers[i].method
@@ -253,24 +295,7 @@ export default function express({ substore: $ }) {
             }
         }
 
-        if (handler) {
-            req.params = extractPathParams(handler.pattern, path) || {};
-            req.route = { path: handler.pattern };
-            const cb = handler.callback;
-            try {
-                if (cb.constructor.name === 'AsyncFunction') {
-                    await cb(req, res, () => {});
-                } else {
-                    cb(req, res, () => {});
-                }
-            } catch (err) {
-                res.status(500).json({
-                    status: 'failed',
-                    message: `Internal Server Error: ${err.message || err}`,
-                });
-            }
-        }
-        // 无匹配由外层 404
+        return handler;
     }
 
     return app;

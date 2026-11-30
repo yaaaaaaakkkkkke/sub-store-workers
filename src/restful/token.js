@@ -349,16 +349,15 @@ function deleteTokenItem(token, type, name) {
     return match;
 }
 
-function matchesShareToken(item, { token, type, name, pathname }) {
-    return (
-        item.token === token &&
-        (type ? item.type === type : true) &&
-        (name ? item.name === name : true) &&
-        (pathname
-            ? `/share/${item.type}/${item.name}` === pathname ||
-              pathname.startsWith(`/share/${item.type}/${item.name}/`)
-            : true)
-    );
+function matchesShareToken(item, { token, type, name }) {
+    return Boolean(token && type && name && item?.token === token &&
+        item.type === type && item.name === name);
+}
+
+export function getRequestShareToken(req, type, name) {
+    const checked = req.subStoreShareToken;
+    return name === req.params?.name && matchesShareToken(checked, { token: req.query?.token, type, name })
+        ? checked : null;
 }
 
 function isShareTokenUsable(item) {
@@ -404,6 +403,16 @@ function consumeShareToken(query) {
     return nextToken;
 }
 
+function consumeShareTokenForRequest(req, type) {
+    const query = { token: req.query?.token, type, name: req.params?.name };
+    if (!query.token || !query.type || !query.name) return null;
+    // An explicit null is the fake-node route, not an invitation to consume again.
+    if (Object.hasOwn(req, 'subStoreShareToken')) return getRequestShareToken(req, type, query.name);
+    const token = consumeShareToken(query);
+    if (token) req.subStoreShareToken = token;
+    return token;
+}
+
 function findShareToken(query) {
     const allTokens = $.read(TOKENS_KEY) || [];
     return (
@@ -426,4 +435,4 @@ function shouldArchiveDeletion(mode) {
     );
 }
 
-export { createTokenItem, deleteTokenItem, consumeShareToken, findShareToken };
+export { createTokenItem, deleteTokenItem, consumeShareToken, consumeShareTokenForRequest, findShareToken };

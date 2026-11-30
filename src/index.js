@@ -178,27 +178,30 @@ export default {
 
             // /share/ 路由的 token 验证（与上游 Node.js 版 be_merge 行为一致）
             // 所有 /share/ 请求都必须携带有效 token，未分享的订阅/文件不可直接访问
+            let share;
             if (pathname.startsWith('/share/')) {
                 if (request.method.toUpperCase() !== 'GET') {
                     return jsonFailure(405, 'Method not allowed');
                 }
-                const tokenValue = url.searchParams.get('token');
-                if (!tokenValue) {
+                const tokens = url.searchParams.getAll('token');
+                if (tokens.length !== 1 || !tokens[0]) {
                     // 未提供 token，拒绝访问
                     return jsonFailure(403, 'Share token is required');
                 }
-                const decodedPathname = decodeURIComponent(pathname);
-                const shareToken = consumeShareToken({
-                    token: tokenValue,
-                    pathname: decodedPathname,
+                share = $app.matchShareRoute(pathname);
+                if (!share) return jsonFailure(404, 'Share route not found');
+                share.token = consumeShareToken({
+                    token: tokens[0], type: share.type, name: share.params.name,
                 });
-                if (!shareToken) {
+                if (!share.token) {
                     // token 无效
                     const settings = $.read(SETTINGS_KEY);
                     if (settings?.appearanceSetting?.invalidShareFakeNode) {
                         // 返回假节点
                         const fakeUrl = new URL(request.url);
-                        fakeUrl.pathname = pathname.replace(/\/share\/.*?\//, '/share/sub/');
+                        fakeUrl.pathname = pathname.replace(`/share/${share.type}/`, '/share/sub/');
+                        share = $app.matchShareRoute(fakeUrl.pathname);
+                        if (!share) return jsonFailure(404, 'Share route not found');
                         fakeUrl.searchParams.set('_fakeNode', 'true');
                         request = new Request(fakeUrl.toString(), request);
                     } else {
@@ -209,7 +212,7 @@ export default {
             }
 
             // 路由分发
-            const response = await $app.handleRequest(request);
+            const response = await $app.handleRequest(request, share);
 
             // 禁止 Cloudflare CDN/边缘节点缓存动态 API 响应
             // 未设置此头时，不同 URL 路径（如 /share/ 和 /download/）的响应可能被独立缓存，
