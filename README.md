@@ -20,7 +20,7 @@ Sub-Store 后端的 Cloudflare Workers 移植版
 </a>
 </p>
 
-> **注意**：一键部署按钮**仅供参考**，由于项目需要本地构建（esbuild + Sub-Store 源码），实际无法直接通过此按钮完成部署。请参照下方[手动部署步骤](#部署)。
+> **一键部署**：点击上方 **Deploy to Cloudflare** 按钮即可通过 Cloudflare Workers Builds 自动克隆上游 Sub-Store、构建并创建 KV 完成部署（首次部署会自动绑定 `SUB_STORE_DATA` KV）。如需自定义域名或 Pages 部署，请参照下方[手动部署步骤](#部署)。
 >
 > **自动部署**：本仓库已内置 GitHub Actions 工作流，每天自动检测上游 Sub-Store 更新并部署到 Cloudflare。只需配置 Secrets 即可开启，无需本地操作。详见 [GitHub Actions 自动同步上游](#同步更新)。
 

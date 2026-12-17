@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "sub-store-workers",
+  "main": "dist/worker.js",
+  "compatibility_date": "2024-09-23",
+  "compatibility_flags": ["nodejs_compat"],
+  // Cloudflare Deploy Button 会自动创建 KV 命名空间并替换为实际 ID
+  "kv_namespaces": [
+    {
+      "binding": "SUB_STORE_DATA",
+      "id": "00000000000000000000000000000000"
+    }
+  ],
+  // 定时同步（每天 UTC 15:55 = 北京 23:55 执行）
+  "triggers": {
+    "crons": ["55 15 * * *"]
+  },
+  "vars": {
+    "SCRIPT_ENGINE": "quickjs",
+    "SUB_STORE_BACKEND_CUSTOM_NAME": "Workers",
+    "SUB_STORE_BACKEND_CUSTOM_ICON": "https://cdn.jsdelivr.net/gh/yaaaaaaakkkkkke/sub-store-workers@main/png/cloudflare.png"
+  }
+}

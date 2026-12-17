@@ -6,9 +6,30 @@ const fs = require('fs');
 
 // 路径配置
 const WORKERS_SRC = path.resolve(__dirname, 'src');
-const ORIGINAL_SRC = path.resolve(__dirname, '..', 'Sub-Store', 'backend', 'src');
-const UPSTREAM_REPO = path.resolve(__dirname, '..', 'Sub-Store');
+const DEFAULT_UPSTREAM_REPO = path.resolve(__dirname, '..', 'Sub-Store');
+const FALLBACK_UPSTREAM_REPO = path.resolve(__dirname, '.upstream', 'Sub-Store');
 const UPSTREAM_SHA_FILE = path.resolve(__dirname, '.upstream-sha');
+
+function ensureUpstreamRepo() {
+    if (fs.existsSync(path.join(DEFAULT_UPSTREAM_REPO, 'backend', 'src'))) {
+        return DEFAULT_UPSTREAM_REPO;
+    }
+    if (fs.existsSync(path.join(FALLBACK_UPSTREAM_REPO, 'backend', 'src'))) {
+        return FALLBACK_UPSTREAM_REPO;
+    }
+
+    console.log('[upstream] 未找到本地 Sub-Store 源码，自动浅克隆上游仓库...');
+    fs.mkdirSync(path.dirname(FALLBACK_UPSTREAM_REPO), { recursive: true });
+    execFileSync(
+        'git',
+        ['clone', '--depth', '1', 'https://github.com/sub-store-org/Sub-Store.git', FALLBACK_UPSTREAM_REPO],
+        { stdio: 'inherit' },
+    );
+    return FALLBACK_UPSTREAM_REPO;
+}
+
+const UPSTREAM_REPO = ensureUpstreamRepo();
+const ORIGINAL_SRC = path.join(UPSTREAM_REPO, 'backend', 'src');
 
 /**
  * 校验 ../Sub-Store 的实际版本与 .upstream-sha 标记是否一致。
@@ -92,6 +113,14 @@ function resolveFile(basePath) {
 const aliasPlugin = {
     name: 'substore-alias',
     setup(build) {
+        // 解析硬编码的 ../Sub-Store/ 相对导入（支持 .upstream/Sub-Store 回退目录）
+        build.onResolve({ filter: /^(?:\.\.\/)+Sub-Store\// }, (args) => {
+            const relPath = args.path.replace(/^(?:\.\.\/)+Sub-Store\//, '');
+            const resolved = resolveFile(path.join(UPSTREAM_REPO, relPath));
+            if (resolved) return { path: resolved };
+            return null;
+        });
+
         // 解析 @/ 导入
         build.onResolve({ filter: /^@\// }, (args) => {
             const relPath = args.path.slice(2); // strip "@/"

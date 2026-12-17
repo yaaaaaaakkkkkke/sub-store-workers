@@ -5,3 +5,4 @@ pages-dist/quickjs.wasm
 .wrangler/
 .dev.vars
 wrangler.toml
+.upstream/
