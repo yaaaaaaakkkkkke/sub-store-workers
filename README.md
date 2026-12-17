@@ -102,7 +102,11 @@ npx wrangler login
 npx wrangler kv namespace create SUB_STORE_DATA
 ```
 
-将返回的 `id` 填入 `wrangler.toml`：
+复制配置模板并将返回的 `id` 填入 `wrangler.toml`（本地存在 `wrangler.toml` 时 `npm run dev` / `npm run deploy` 会自动优先使用它，覆盖仓库自带的 `wrangler.jsonc`）：
+
+```bash
+cp wrangler.toml.example wrangler.toml
+```
 
 ```toml
 [[kv_namespaces]]
