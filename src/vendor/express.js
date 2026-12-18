@@ -5,10 +5,9 @@ import { ENV } from './open-api';
 export default function express({ substore: $ }) {
     const DEFAULT_HEADERS = {
         'Content-Type': 'text/plain;charset=UTF-8',
-        'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'POST,GET,OPTIONS,PATCH,PUT,DELETE',
         'Access-Control-Allow-Headers':
-            'Origin, X-Requested-With, Content-Type, Accept',
+            'Origin, X-Requested-With, Content-Type, Accept, Authorization, Cache-Control',
         'X-Powered-By': 'Sub-Store-Workers',
     };
 

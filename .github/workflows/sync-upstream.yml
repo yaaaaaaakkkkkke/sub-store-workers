@@ -170,8 +170,21 @@ jobs:
           cat > wrangler.toml <<'TOML'
           name = "sub-store-workers"
           main = "dist/worker.js"
-          compatibility_date = "2024-09-23"
+          compatibility_date = "2025-10-01"
           compatibility_flags = ["nodejs_compat"]
+
+          [assets]
+          directory = "./frontend-dist"
+          binding = "ASSETS"
+          run_worker_first = true
+
+          [[durable_objects.bindings]]
+          name = "SUB_STORE_DO"
+          class_name = "SubStoreDO"
+
+          [[migrations]]
+          tag = "v1"
+          new_sqlite_classes = ["SubStoreDO"]
 
           [[kv_namespaces]]
           binding = "SUB_STORE_DATA"
@@ -198,8 +211,24 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: npx wrangler deploy --config wrangler.toml
 
-      - name: Prepare Pages bundle
+      - name: Check Pages deploy switch
         if: steps.check.outputs.needed == 'true'
+        id: pages_switch
+        env:
+          NO_PAGE: ${{ secrets.NO_PAGE }}
+          PAGES_PROJECT_NAME: ${{ secrets.PAGES_PROJECT_NAME }}
+        run: |
+          LOWER=$(printf '%s' "${NO_PAGE}" | tr '[:upper:]' '[:lower:]')
+          if [ "$LOWER" = "true" ] || [ "$LOWER" = "1" ] || [ "$LOWER" = "yes" ] || [ -z "${PAGES_PROJECT_NAME}" ]; then
+            echo "deploy_pages=false" >> $GITHUB_OUTPUT
+            echo "Pages deployment skipped (NO_PAGE=${NO_PAGE:-unset}, PAGES_PROJECT_NAME=${PAGES_PROJECT_NAME:+set})"
+          else
+            echo "deploy_pages=true" >> $GITHUB_OUTPUT
+            echo "Pages deployment enabled for project: ${PAGES_PROJECT_NAME}"
+          fi
+
+      - name: Prepare Pages bundle
+        if: steps.check.outputs.needed == 'true' && steps.pages_switch.outputs.deploy_pages == 'true'
         working-directory: sub-store-workers
         run: |
           mkdir -p pages-dist
@@ -207,7 +236,7 @@ jobs:
           cp dist/quickjs.wasm pages-dist/quickjs.wasm
 
       - name: Deploy Pages
-        if: steps.check.outputs.needed == 'true'
+        if: steps.check.outputs.needed == 'true' && steps.pages_switch.outputs.deploy_pages == 'true'
         working-directory: sub-store-workers
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -220,7 +249,7 @@ jobs:
             --commit-dirty=true
 
       - name: Set Pages environment variables
-        if: steps.check.outputs.needed == 'true'
+        if: steps.check.outputs.needed == 'true' && steps.pages_switch.outputs.deploy_pages == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -252,15 +281,40 @@ jobs:
 
       - name: Health check
         if: steps.check.outputs.needed == 'true'
+        env:
+          WORKERS_SUBDOMAIN: ${{ secrets.WORKERS_SUBDOMAIN }}
+          BACKEND_PATH: ${{ secrets.SUB_STORE_FRONTEND_BACKEND_PATH }}
         run: |
-          URL="https://sub-store-workers.${{ secrets.WORKERS_SUBDOMAIN }}.workers.dev"
+          BASE_URL="https://sub-store-workers.${WORKERS_SUBDOMAIN}.workers.dev"
+          PREFIX="${BACKEND_PATH%/}"
+          if [ -n "$PREFIX" ] && [ "${PREFIX#/}" = "$PREFIX" ]; then
+            PREFIX="/$PREFIX"
+          fi
           for i in 1 2 3; do
             sleep 10
-            CODE=$(curl -s -o /dev/null -w "%{http_code}" "$URL/")
-            echo "Attempt $i: HTTP $CODE"
-            if [ "$CODE" = "200" ] || [ "$CODE" = "302" ] || [ "$CODE" = "404" ]; then
-              echo "Worker is alive"
-              exit 0
+            if [ -n "$PREFIX" ]; then
+              STATUS_URL="${BASE_URL}${PREFIX}/api/utils/worker-status"
+              BODY=$(curl -sS -w "\n%{http_code}" "$STATUS_URL")
+              CODE=$(printf '%s' "$BODY" | tail -n1)
+              JSON=$(printf '%s' "$BODY" | sed '$d')
+              echo "Attempt $i (worker-status): HTTP $CODE"
+              if [ "$CODE" = "200" ]; then
+                KV_OK=$(printf '%s' "$JSON" | jq -r '.data.kv.bound // false')
+                AUTH_OK=$(printf '%s' "$JSON" | jq -r '.data.auth.backendPathConfigured // false')
+                if [ "$KV_OK" = "true" ] && [ "$AUTH_OK" = "true" ]; then
+                  echo "Worker status verified (kv.bound=true, auth=true)"
+                  exit 0
+                fi
+                echo "::error::Worker status check failed: kv.bound=$KV_OK auth=$AUTH_OK"
+                exit 1
+              fi
+            else
+              CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/")
+              echo "Attempt $i (/): HTTP $CODE"
+              if [ "$CODE" = "200" ] || [ "$CODE" = "302" ]; then
+                echo "Worker is alive"
+                exit 0
+              fi
             fi
           done
           echo "Worker health check failed"

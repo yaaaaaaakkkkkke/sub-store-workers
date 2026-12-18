@@ -42,18 +42,41 @@ export function normalizeBackendPath(raw) {
 }
 
 /**
+ * 恒定时间字符串比对，降低路径前缀枚举的时序侧信道风险。
+ *
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+export function timingSafeEqual(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const maxLen = Math.max(a.length, b.length);
+    let diff = a.length ^ b.length;
+    for (let i = 0; i < maxLen; i++) {
+        const ca = i < a.length ? a.charCodeAt(i) : 0;
+        const cb = i < b.length ? b.charCodeAt(i) : 0;
+        diff |= ca ^ cb;
+    }
+    return diff === 0;
+}
+
+/**
  * 判断 pathname 是否带了正确的前缀。
  *
- * 严格匹配：必须完全相等，或前缀后紧跟 `/`。
+ * 严格匹配：必须完全相等，或前缀后紧跟 `/`（采用恒定时间比对）。
  *
  * @param {string} pathname
  * @param {string} backendPath - 已归一化的前缀
  * @returns {boolean}
  */
 export function matchesBackendPath(pathname, backendPath) {
-    if (!backendPath) return false;
+    if (!backendPath || typeof pathname !== 'string') return false;
+    const candidate = pathname.slice(0, backendPath.length);
+    const prefixMatches = timingSafeEqual(candidate, backendPath);
+    if (!prefixMatches) return false;
     return (
-        pathname === backendPath || pathname.startsWith(`${backendPath}/`)
+        pathname.length === backendPath.length ||
+        pathname.charCodeAt(backendPath.length) === 47 // '/'
     );
 }
 

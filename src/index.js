@@ -36,35 +36,93 @@ import {
     matchesBackendPath,
     stripBackendPath,
 } from '@/utils/backend-path';
+import {
+    resolveWorkersCorsPolicy,
+    getWorkersCorsHeaders,
+    getPreflightCorsHeaders,
+} from '@/utils/cors';
+import { isTruthyEnv } from '@/utils/safe-env';
+import { buildAuditEntry, appendAuditLog } from '@/utils/audit-log';
+import { ensureMmdbLoaded } from '@/utils/geo';
+import {
+    createStorageAdapter,
+    hasAnyStorageBinding,
+} from '@/vendor/storage';
 
-// CORS 响应头。集中在一处，便于后续从 '*' 收紧为白名单时单点修改
-// （上游 2.38.x 起默认已不再是 '*'，见 ../Sub-Store/backend/src/utils/cors.js）
-const CORS_HEADERS = { 'Access-Control-Allow-Origin': '*' };
+export { SubStoreDO } from '@/vendor/store-do';
+
+/**
+ * 将策略计算出的 CORS 头合并到响应对象上。
+ *
+ * @param {Response} response
+ * @param {Record<string, string>} corsHeaders
+ * @returns {Response}
+ */
+function applyCorsHeaders(response, corsHeaders) {
+    if (!corsHeaders) return response;
+    if (corsHeaders['Access-Control-Allow-Origin']) {
+        response.headers.set(
+            'Access-Control-Allow-Origin',
+            corsHeaders['Access-Control-Allow-Origin'],
+        );
+    } else {
+        response.headers.delete('Access-Control-Allow-Origin');
+    }
+    if (corsHeaders.Vary) {
+        const existing = response.headers.get('Vary');
+        if (!existing) {
+            response.headers.set('Vary', corsHeaders.Vary);
+        } else if (
+            !existing
+                .split(',')
+                .map((v) => v.trim().toLowerCase())
+                .includes(corsHeaders.Vary.toLowerCase())
+        ) {
+            response.headers.set('Vary', `${existing}, ${corsHeaders.Vary}`);
+        }
+    }
+    return response;
+}
 
 /**
  * 统一构造 `{ status: 'failed', message }` 形态的 JSON 失败响应。
  *
  * @param {number} status - HTTP 状态码
  * @param {string} message - 失败原因
+ * @param {Record<string, string>} [corsHeaders]
  * @returns {Response}
  */
-function jsonFailure(status, message) {
+function jsonFailure(status, message, corsHeaders = {}) {
     return new Response(JSON.stringify({ status: 'failed', message }), {
         status,
-        headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+        headers: { 'Content-Type': 'application/json', ...corsHeaders },
     });
 }
 
 /**
- * 回写 KV 并确保推送完成。正常返回与异常兜底两条路径都要执行。
+ * 回写 KV 并确保推送完成。
+ * 写操作（非 GET/HEAD）在响应前同步落盘，避免客户端紧接着刷新读到旧状态。
  *
  * @param {ExecutionContext} ctx
+ * @param {{ syncPersist?: boolean }} [options]
  */
-function flushPending(ctx) {
-    ctx.waitUntil(
-        Promise.all([$.persistCache(), ...($.pendingPushes || [])]),
-    );
+async function flushPending(ctx, { syncPersist = false } = {}) {
+    const pushes = $.pendingPushes || [];
     $.pendingPushes = [];
+
+    if (syncPersist) {
+        try {
+            await $.persistCache();
+        } catch (e) {
+            console.error(`[KV] 同步回写失败: ${e.message ?? e}`);
+        }
+        if (pushes.length > 0) {
+            ctx.waitUntil(Promise.all(pushes));
+        }
+        return;
+    }
+
+    ctx.waitUntil(Promise.all([$.persistCache(), ...pushes]));
 }
 
 // 初始化应用及路由
@@ -100,58 +158,81 @@ export default {
     },
 
     async fetch(request, env, ctx) {
+        const requestUrl = new URL(request.url);
+        const origin = request.headers.get('Origin') || '';
+        const corsPolicy = resolveWorkersCorsPolicy(env, requestUrl.origin);
+        const corsHeaders = getWorkersCorsHeaders(corsPolicy, origin);
+
         try {
-            const kvError = validateKVBinding(env);
+            const kvError = validateKVBinding(env, corsHeaders);
             if (kvError) return kvError.response;
 
             // CORS 预检
             if (request.method === 'OPTIONS') {
                 return new Response(null, {
-                    headers: {
-                        ...CORS_HEADERS,
-                        'Access-Control-Allow-Methods': '*',
-                        'Access-Control-Allow-Headers': '*',
-                        'Access-Control-Max-Age': '86400',
-                    },
+                    status: 204,
+                    headers: getPreflightCorsHeaders(corsPolicy, origin),
                 });
             }
 
-            const url = new URL(request.url);
+            const url = requestUrl;
             let pathname = url.pathname;
+            const method = request.method.toUpperCase();
 
             // 路径前缀鉴权（可选）
             // 配置 SUB_STORE_FRONTEND_BACKEND_PATH = "/你的密码" 后
             // 前端后端地址填: https://xxx.pages.dev/你的密码
-            // 管理 API 需要带前缀才能访问，分享链接（download/preview）不受影响
-            //
-            // 归一化处理 '/'、'/密码/'、'密码' 这几种会锁死部署的写法（详见
-            // @/utils/backend-path）：归一化后为空串时按「未设置」处理，管理 API
-            // 公开并发出安全告警，而不是全部返回 401 且无任何入口。
+            // 管理 API 需要带前缀才能访问，分享链接（download/preview）默认不受影响；
+            // 若同时启用 SUB_STORE_REQUIRE_SHARE_TOKEN=true，则裸 /api/download、/api/preview、
+            // /api/sub/flow 也必须带路径前缀，外部仅能通过 /share/*?token=... 访问。
             const backendPath = normalizeBackendPath(
                 env.SUB_STORE_FRONTEND_BACKEND_PATH,
             );
-            const isPublicPath = /^\/(api\/download|api\/preview|api\/sub\/flow)/.test(pathname);
+            const requireShareToken = isTruthyEnv(
+                env.SUB_STORE_REQUIRE_SHARE_TOKEN,
+            );
+            const isBareDownloadPath = pathname.startsWith('/download/');
+            const isPublicPath =
+                !requireShareToken &&
+                (/^\/(api\/download|api\/preview|api\/sub\/flow)/.test(pathname) ||
+                    isBareDownloadPath);
             const isManagementApi = !isPublicPath && pathname.startsWith('/api/');
             const isAuthDisabledManagementApi = !backendPath && isManagementApi;
             if (isAuthDisabledManagementApi) {
                 console.warn(`[Security] SUB_STORE_FRONTEND_BACKEND_PATH is not configured; management API is publicly accessible: ${pathname}`);
             }
+            let authenticatedWithPrefix = false;
             if (backendPath) {
-                if (!isPublicPath && pathname.startsWith('/api/')) {
-                    // 直接访问 /api/* 没带前缀，拒绝
-                    return jsonFailure(401, 'Unauthorized');
-                }
-                if (pathname === backendPath) {
-                    // 精确匹配前缀，重定向到带 / 的路径
-                    return new Response(null, {
-                        status: 302,
-                        headers: {
-                            'Location': new URL(backendPath + '/', request.url).toString(),
-                            ...CORS_HEADERS,
-                        },
-                    });
+                if (
+                    (!isPublicPath && pathname.startsWith('/api/')) ||
+                    (requireShareToken && isBareDownloadPath)
+                ) {
+                    // 直接访问受保护的 /api/*（或启用强制分享令牌后的裸 /download/*）没带前缀，拒绝
+                    ctx.waitUntil(
+                        appendAuditLog(
+                            env,
+                            buildAuditEntry({
+                                request,
+                                event: 'unauthorized_access',
+                                status: 401,
+                                backendPath,
+                            }),
+                        ),
+                    );
+                    return jsonFailure(401, 'Unauthorized', corsHeaders);
                 }
                 if (matchesBackendPath(pathname, backendPath)) {
+                    authenticatedWithPrefix = true;
+                    if (pathname === backendPath) {
+                        // 精确匹配前缀，重定向到带 / 的路径
+                        return new Response(null, {
+                            status: 302,
+                            headers: {
+                                Location: new URL(backendPath + '/', request.url).toString(),
+                                ...corsHeaders,
+                            },
+                        });
+                    }
                     // 带了前缀，剥离后交给路由
                     pathname = stripBackendPath(pathname, backendPath);
                     const newUrl = new URL(request.url);
@@ -164,36 +245,108 @@ export default {
                 }
             }
 
+            // 绑定了 Workers Static Assets（托管官方前端）时：
+            // 仅把非后端路径（非 /api/*、/download/*、/share/*、且不匹配密码前缀）的 GET/HEAD 请求交给静态资源，
+            // 并对 SPA 路由回退 index.html；未绑定 ASSETS 时保持原后端行为（根路径 302 到官方前端）。
+            const hasAssets = typeof env?.ASSETS?.fetch === 'function';
+            const isBackendRoute =
+                authenticatedWithPrefix ||
+                pathname.startsWith('/api/') ||
+                pathname.startsWith('/download/') ||
+                pathname.startsWith('/share/');
+            if (hasAssets && !isBackendRoute && (method === 'GET' || method === 'HEAD')) {
+                const assetResp = await env.ASSETS.fetch(request);
+                if (assetResp.status !== 404) {
+                    return assetResp;
+                }
+                // SPA history fallback（如 /subs、/sync、/files 等前端路由）
+                // 请求 '/' 而非 '/index.html'，避免 Workers Assets 默认 html_handling 把 /index.html 307 重定向到 /
+                const accept = request.headers.get('Accept') || '';
+                const looksLikeFile = /\.[a-zA-Z0-9]{1,8}$/.test(pathname);
+                if (!looksLikeFile && (accept.includes('text/html') || accept.includes('*/*') || !accept)) {
+                    const rootUrl = new URL('/', request.url);
+                    return env.ASSETS.fetch(new Request(rootUrl.toString(), request));
+                }
+                return assetResp;
+            }
+
             // 注入环境变量
             globalThis.__workerEnv = env;
 
-            // 从 KV 加载数据
-            await $.initFromKV(env.SUB_STORE_DATA);
+            // 若配置了 MMDB URL，在下载/预览/解析/节点查询等涉及代理处理的路径按需预热（失败静默降级）
+            if (
+                (env.MMDB_COUNTRY_URL ||
+                    env.SUB_STORE_MMDB_COUNTRY_URL ||
+                    env.MMDB_ASN_URL ||
+                    env.SUB_STORE_MMDB_ASN_URL) &&
+                /^\/(download|share|api\/preview|api\/utils\/node-info|api\/sync)/.test(
+                    pathname,
+                )
+            ) {
+                await ensureMmdbLoaded(env);
+            }
+
+            // 从持久化层（Durable Object SQLite 优先，回退 KV）加载数据：
+            // 管理 API、带密码前缀、或非幂等写请求跳过 KV 60s 边缘缓存，
+            // 避免保存配置后 60 秒内读回旧值导致后续写操作覆盖丢失。
+            const storage = createStorageAdapter(env);
+            const isWriteMethod = !['GET', 'HEAD'].includes(method);
+            const bypassKvCache =
+                authenticatedWithPrefix ||
+                isManagementApi ||
+                isWriteMethod ||
+                pathname.startsWith('/share/');
+            await $.initFromKV(storage, {
+                bypassCache: bypassKvCache,
+            });
             $.workerEnv = env;
 
             // 数据迁移
             migrate();
 
-            console.log(`Sub-Store Workers v${version} handling: ${request.method} ${pathname}`);
+            console.log(`Sub-Store Workers v${version} handling: ${method} ${pathname}`);
 
             // /share/ 路由的 token 验证（与上游 Node.js 版 be_merge 行为一致）
             // 所有 /share/ 请求都必须携带有效 token，未分享的订阅/文件不可直接访问
             let share;
+            let shareTokenConsumed = false;
             if (pathname.startsWith('/share/')) {
-                if (request.method.toUpperCase() !== 'GET') {
-                    return jsonFailure(405, 'Method not allowed');
+                if (method !== 'GET') {
+                    return jsonFailure(405, 'Method not allowed', corsHeaders);
                 }
                 const tokens = url.searchParams.getAll('token');
                 if (tokens.length !== 1 || !tokens[0]) {
                     // 未提供 token，拒绝访问
-                    return jsonFailure(403, 'Share token is required');
+                    ctx.waitUntil(
+                        appendAuditLog(
+                            env,
+                            buildAuditEntry({
+                                request,
+                                event: 'missing_share_token',
+                                status: 403,
+                                backendPath,
+                            }),
+                        ),
+                    );
+                    return jsonFailure(403, 'Share token is required', corsHeaders);
                 }
                 share = $app.matchShareRoute(pathname);
-                if (!share) return jsonFailure(404, 'Share route not found');
+                if (!share) return jsonFailure(404, 'Share route not found', corsHeaders);
                 share.token = consumeShareToken({
                     token: tokens[0], type: share.type, name: share.params.name,
                 });
                 if (!share.token) {
+                    ctx.waitUntil(
+                        appendAuditLog(
+                            env,
+                            buildAuditEntry({
+                                request,
+                                event: 'invalid_share_token',
+                                status: 404,
+                                backendPath,
+                            }),
+                        ),
+                    );
                     // token 无效
                     const settings = $.read(SETTINGS_KEY);
                     if (settings?.appearanceSetting?.invalidShareFakeNode) {
@@ -201,18 +354,21 @@ export default {
                         const fakeUrl = new URL(request.url);
                         fakeUrl.pathname = pathname.replace(`/share/${share.type}/`, '/share/sub/');
                         share = $app.matchShareRoute(fakeUrl.pathname);
-                        if (!share) return jsonFailure(404, 'Share route not found');
+                        if (!share) return jsonFailure(404, 'Share route not found', corsHeaders);
                         fakeUrl.searchParams.set('_fakeNode', 'true');
                         request = new Request(fakeUrl.toString(), request);
                     } else {
-                        return jsonFailure(404, 'Invalid or expired share token');
+                        return jsonFailure(404, 'Invalid or expired share token', corsHeaders);
                     }
+                } else {
+                    shareTokenConsumed = true;
                 }
                 // token 有效，继续正常路由
             }
 
             // 路由分发
             const response = await $app.handleRequest(request, share);
+            applyCorsHeaders(response, corsHeaders);
 
             // 禁止 Cloudflare CDN/边缘节点缓存动态 API 响应
             // 未设置此头时，不同 URL 路径（如 /share/ 和 /download/）的响应可能被独立缓存，
@@ -224,26 +380,44 @@ export default {
                 response.headers.set('X-Sub-Store-Security-Warning', 'SUB_STORE_FRONTEND_BACKEND_PATH is not configured; management API is public');
             }
 
-            // 回写 KV + 确保推送完成
-            flushPending(ctx);
+            // 管理写操作写入轻量审计日志（异步不阻塞响应，排除清除审计日志本身）
+            if (isWriteMethod && pathname !== '/api/utils/audit-logs') {
+                ctx.waitUntil(
+                    appendAuditLog(
+                        env,
+                        buildAuditEntry({
+                            request,
+                            event: 'management_write',
+                            status: response.status,
+                            backendPath,
+                        }),
+                    ),
+                );
+            }
+
+            // 写操作与按次分享消费同步落盘，避免紧接着的请求读到旧数据
+            await flushPending(ctx, {
+                syncPersist: isWriteMethod || shareTokenConsumed,
+            });
 
             return response;
         } catch (e) {
             console.error(`Unhandled error: ${e.message}\n${e.stack}`);
             // 出错也尝试回写
-            flushPending(ctx);
-            return jsonFailure(500, 'Internal Server Error');
+            await flushPending(ctx);
+            return jsonFailure(500, 'Internal Server Error', corsHeaders);
         }
     },
 };
 
-function validateKVBinding(env) {
-    if (env?.SUB_STORE_DATA?.get && env?.SUB_STORE_DATA?.put) return null;
+function validateKVBinding(env, corsHeaders = {}) {
+    if (hasAnyStorageBinding(env)) return null;
     return {
-        message: 'Missing KV binding: SUB_STORE_DATA',
+        message: 'Missing storage binding: SUB_STORE_DO or SUB_STORE_DATA',
         response: jsonFailure(
             500,
-            'Missing KV binding: SUB_STORE_DATA. Please bind a Cloudflare KV namespace named SUB_STORE_DATA before running Sub-Store Workers.',
+            'Missing storage binding: bind either Durable Object SUB_STORE_DO or KV namespace SUB_STORE_DATA before running Sub-Store Workers.',
+            corsHeaders,
         ),
     };
 }
@@ -252,7 +426,7 @@ function validateKVBinding(env) {
 async function cronSyncArtifacts(env) {
     try {
         globalThis.__workerEnv = env;
-        await $.initFromKV(env.SUB_STORE_DATA);
+        await $.initFromKV(createStorageAdapter(env), { bypassCache: true });
         $.workerEnv = env;
 
         console.log(`[Cron] Sub-Store Workers v${version} 开始同步...`);

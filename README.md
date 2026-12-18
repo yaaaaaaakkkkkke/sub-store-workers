@@ -26,12 +26,24 @@ Sub-Store 后端的 Cloudflare Workers 移植版
 
 ## 简介
 
-将 [Sub-Store](https://github.com/sub-store-org/Sub-Store) 后端部署到 Cloudflare Workers / Pages，无需服务器，免费使用。
+将 [Sub-Store](https://github.com/sub-store-org/Sub-Store) 完整部署到 Cloudflare Workers（含同域官方前端），无需服务器，免费版可用。
 
-- **零服务器**：运行在 Cloudflare 边缘网络
-- **KV 持久化**：数据存储在 Cloudflare KV
-- **完整功能**：复用原始后端全部业务逻辑（订阅管理、格式转换、下载、预览等）
+- **单 Worker 前后端一体**：通过 Workers Static Assets 自动打包官方 `Sub-Store-Front-End` Release，打开域名即可使用管理界面
+- **强一致持久化**：优先使用 **Durable Objects (SQLite)** 串行存储，解决多实例并发写覆盖与 KV 60s 最终一致性问题；保留 KV 回退与首次启动无损自动迁移
+- **完整功能**：复用原始后端全部业务逻辑（订阅管理、格式转换、下载、预览、QuickJS WASM 脚本沙箱、可选 GeoIP MMDB）
+- **安全加固**：敏感环境变量白名单过滤、CORS 白名单、恒定时间前缀鉴权、可选强制分享令牌模式（`SUB_STORE_REQUIRE_SHARE_TOKEN`）、轻量安全审计日志与 Telegram/Shoutrrr 推送告警
 - **预编译解析器**：peggy 文法在构建时编译，避免运行时 eval()
+
+### 新增可选环境变量说明
+
+| 变量 | 说明 |
+|---|---|
+| `SUB_STORE_CORS_ALLOWED_ORIGINS` | 自定义 CORS 允许源（逗号分隔；默认放行官方前端与当前同源，填 `*` 全放行） |
+| `SUB_STORE_REQUIRE_SHARE_TOKEN` | 设为 `true` 后关闭裸 `/download/*`、`/api/download/*` 公开访问，外部仅能走带 token 的 `/share/*` |
+| `SUB_STORE_DISABLE_EDGE_CACHE` / `SUB_STORE_EDGE_CACHE_TTL` | 控制出站订阅 `caches.default` 边缘缓存（默认 60 秒 + 源站故障回退） |
+| `TG_BOT_TOKEN` + `TG_CHAT_ID` | 原生 Telegram Bot 推送通知（同时支持 `SUB_STORE_PUSH_SERVICE` 填 `telegram://` / `bark://` / `discord://` / HTTP 模板） |
+| `MMDB_COUNTRY_URL` / `MMDB_ASN_URL` | 可选 GeoIP Country / ASN MMDB 下载地址（纯 JS `mmdb-lib` 按需加载并缓存） |
+| `NO_PAGE`（GitHub Actions Secret） | 设为 `true`（或留空 `PAGES_PROJECT_NAME`）跳过 Cloudflare Pages 部署，仅部署单 Worker |
 
 ## 目录
 

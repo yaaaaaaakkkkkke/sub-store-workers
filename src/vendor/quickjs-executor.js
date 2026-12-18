@@ -27,6 +27,7 @@
 
 import quickjsWasmModule from './quickjs.wasm';
 import YAML from '@/utils/yaml';
+import { Base64 } from 'js-base64';
 
 // 使用全局作用域缓存，避免跨请求重复编译 WASM
 if (typeof globalThis.__quickjsModule === 'undefined') {
@@ -126,19 +127,55 @@ async function newSandboxContext() {
 }
 
 /**
- * 向沙箱注入 API 全局变量和基础工具
+ * 将宿主值安全序列化为 JSON 字符串（跳过纯函数与循环引用，避免无意义序列化大对象）。
+ */
+function safeSerializeForSandbox(value) {
+    if (value === undefined || typeof value === 'function') return null;
+    try {
+        var json = JSON.stringify(value, function (_k, v) {
+            if (typeof v === 'function') return undefined;
+            return v;
+        });
+        return json === undefined ? null : json;
+    } catch (e) {
+        return null;
+    }
+}
+
+/**
+ * 向沙箱注入 API 全局变量、宿主桥接函数（b64d/b64e/console/Buffer）和基础工具。
  *
  * @param {object} context - QuickJSContext
  * @param {object} api - 要注入的键值对
  */
 function injectAPI(context, api) {
+    // 这些上游宿主对象包含大量方法/不可序列化状态，跳过 JSON 序列化以节省 CPU
+    var SKIP_JSON_KEYS = {
+        $substore: true,
+        lodash: true,
+        $persistentStore: true,
+        $httpClient: true,
+        $notification: true,
+        ProxyUtils: true,
+        yaml: true,
+        Buffer: true,
+        b64d: true,
+        b64e: true,
+        DOMAIN_RESOLVERS: true,
+        scriptResourceCache: true,
+        flowUtils: true,
+        produceArtifact: true,
+        require: true,
+    };
+
     var apiKeys = Object.keys(api);
     for (var i = 0; i < apiKeys.length; i++) {
         var key = apiKeys[i];
+        if (SKIP_JSON_KEYS[key]) continue;
         var value = api[key];
-        if (value === undefined) continue;
+        var jsonValue = safeSerializeForSandbox(value);
+        if (jsonValue === null) continue;
 
-        var jsonValue = JSON.stringify(value);
         var setResult = context.evalCode(
             'var ' + key + ' = JSON.parse(' + JSON.stringify(jsonValue) + ');'
         );
@@ -152,12 +189,90 @@ function injectAPI(context, api) {
         }
     }
 
-    // 注入基础工具（模拟上游环境中的工具函数）
+    // 宿主桥接：UTF-8 安全的 Base64 编解码（替代 atob/btoa，支持中文节点名）
+    var hostB64d = context.newFunction('__host_b64d', function (strHandle) {
+        var input = strHandle ? context.getString(strHandle) : '';
+        try {
+            return context.newString(Base64.decode(input));
+        } catch (e) {
+            return context.newString('');
+        }
+    });
+    context.setProp(context.global, '__host_b64d', hostB64d);
+    hostB64d.dispose();
+
+    var hostB64e = context.newFunction('__host_b64e', function (strHandle) {
+        var input = strHandle ? context.getString(strHandle) : '';
+        try {
+            return context.newString(Base64.encode(input));
+        } catch (e) {
+            return context.newString('');
+        }
+    });
+    context.setProp(context.global, '__host_b64e', hostB64e);
+    hostB64e.dispose();
+
+    // 宿主桥接：console 日志透传到 Worker 控制台（方便调试用户脚本）
+    var hostLog = context.newFunction('__host_log', function (levelHandle, msgHandle) {
+        var level = levelHandle ? context.getString(levelHandle) : 'log';
+        var msg = msgHandle ? context.getString(msgHandle) : '';
+        var prefix = '[QuickJS]';
+        if (level === 'error') console.error(prefix, msg);
+        else if (level === 'warn') console.warn(prefix, msg);
+        else console.log(prefix, msg);
+    });
+    context.setProp(context.global, '__host_log', hostLog);
+    hostLog.dispose();
+
+    // 宿主桥接：YAML 解析/序列化（供脚本在沙箱内直接读写 Clash/Mihomo YAML）
+    var hostYamlLoad = context.newFunction('__host_yaml_load', function (strHandle) {
+        var input = strHandle ? context.getString(strHandle) : '';
+        var parsed = YAML.safeLoad(input);
+        return context.newString(JSON.stringify(parsed === undefined ? null : parsed));
+    });
+    context.setProp(context.global, '__host_yaml_load', hostYamlLoad);
+    hostYamlLoad.dispose();
+
+    var hostYamlDump = context.newFunction('__host_yaml_dump', function (jsonHandle) {
+        var input = jsonHandle ? context.getString(jsonHandle) : 'null';
+        var dumped = YAML.safeDump(JSON.parse(input));
+        return context.newString(dumped);
+    });
+    context.setProp(context.global, '__host_yaml_dump', hostYamlDump);
+    hostYamlDump.dispose();
+
+    // 注入基础工具（UTF-8 Base64、Buffer 常用子集、console、yaml、基础 URL 解析）
     var baseResult = context.evalCode(
-        'var b64d = function(s) { return atob(s); };\n' +
-        'var b64e = function(s) { return btoa(s); };\n' +
-        'var console = { log: function(){}, warn: function(){}, error: function(){} };\n' +
-        'var Buffer = { from: function(s) { return s; } };'
+        'var b64d = function(s) { return __host_b64d(String(s == null ? "" : s)); };\n' +
+        'var b64e = function(s) { return __host_b64e(String(s == null ? "" : s)); };\n' +
+        'var atob = b64d;\n' +
+        'var btoa = b64e;\n' +
+        'var yaml = {\n' +
+        '  safeLoad: function(s) { return JSON.parse(__host_yaml_load(String(s == null ? "" : s))); },\n' +
+        '  load: function(s) { return JSON.parse(__host_yaml_load(String(s == null ? "" : s))); },\n' +
+        '  safeDump: function(o) { return __host_yaml_dump(JSON.stringify(o)); },\n' +
+        '  dump: function(o) { return __host_yaml_dump(JSON.stringify(o)); },\n' +
+        '};\n' +
+        'var console = {\n' +
+        '  log: function() { __host_log("log", Array.prototype.slice.call(arguments).map(function(x){ return typeof x === "object" ? JSON.stringify(x) : String(x); }).join(" ")); },\n' +
+        '  info: function() { __host_log("log", Array.prototype.slice.call(arguments).map(function(x){ return typeof x === "object" ? JSON.stringify(x) : String(x); }).join(" ")); },\n' +
+        '  warn: function() { __host_log("warn", Array.prototype.slice.call(arguments).map(function(x){ return typeof x === "object" ? JSON.stringify(x) : String(x); }).join(" ")); },\n' +
+        '  error: function() { __host_log("error", Array.prototype.slice.call(arguments).map(function(x){ return typeof x === "object" ? JSON.stringify(x) : String(x); }).join(" ")); },\n' +
+        '};\n' +
+        'var Buffer = {\n' +
+        '  from: function(s, enc) {\n' +
+        '    var str = String(s == null ? "" : s);\n' +
+        '    var decoded = (enc === "base64" || enc === "base64url") ? b64d(str) : str;\n' +
+        '    return {\n' +
+        '      toString: function(outEnc) {\n' +
+        '        if (outEnc === "base64" || outEnc === "base64url") return b64e(decoded);\n' +
+        '        return decoded;\n' +
+        '      }\n' +
+        '    };\n' +
+        '  },\n' +
+        '  isBuffer: function() { return false; }\n' +
+        '};\n' +
+        'var ProxyUtils = { yaml: yaml };'
     );
     if (baseResult.error) {
         var errMsg2 = getErrorMessage(context, baseResult.error);
@@ -407,7 +522,9 @@ function createScriptFunction(script, name, $arguments, $options) {
             var _fn = sandbox.fnHandle;
 
             try {
-                var _callArgs = serializeArgs(_ctx, args);
+                // 只把前 3 个核心业务参数（proxies, targetPlatform, context）序列化进沙箱，
+                // 避免把后面的宿主函数/lodash/$substore 等大对象重复 JSON 序列化浪费 CPU
+                var _callArgs = serializeArgs(_ctx, [proxies, targetPlatform, context]);
                 var _result = await callSandboxFunction(_ctx, _rt, _fn, _callArgs);
                 return _result;
             } finally {

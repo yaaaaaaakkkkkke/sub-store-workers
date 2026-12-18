@@ -4,14 +4,16 @@
   "description": "Sub-Store on Cloudflare Workers",
   "private": true,
   "scripts": {
-    "build": "node esbuild.js",
+    "build:frontend": "node scripts/fetch-frontend.cjs",
+    "build": "node esbuild.js && node scripts/fetch-frontend.cjs",
+    "build:worker": "node esbuild.js",
     "test": "mocha \"src/test/**/*.spec.js\" --require ./scripts/register-tests.cjs --recursive",
     "dev": "node scripts/run-wrangler.cjs dev",
     "deploy": "npm run build && node scripts/run-wrangler.cjs deploy",
-    "deploy:pages": "npm run build && node -e \"const fs=require('fs');fs.mkdirSync('pages-dist',{recursive:true});fs.copyFileSync('dist/worker.js','pages-dist/_worker.js');fs.copyFileSync('dist/quickjs.wasm','pages-dist/quickjs.wasm')\" && wrangler pages deploy pages-dist --project-name sub-store --branch main",
+    "deploy:pages": "npm run build && node -e \"const fs=require('fs');fs.mkdirSync('pages-dist',{recursive:true});fs.copyFileSync('dist/worker.js','pages-dist/_worker.js');fs.copyFileSync('dist/quickjs.wasm','pages-dist/quickjs.wasm')\" && node -e \"const {execFileSync}=require('child_process');const proj=process.env.PAGES_PROJECT_NAME||'sub-store';execFileSync(process.platform==='win32'?'npx.cmd':'npx',['wrangler','pages','deploy','pages-dist','--project-name',proj,'--branch','main'],{stdio:'inherit'})\"",
     "rotate-secret": "powershell -ExecutionPolicy Bypass -File scripts/rotate-secret.ps1",
     "rotate-secret:sh": "bash scripts/rotate-secret.sh",
-    "prepush": "node -e \"let f=require('fs'),t=f.readFileSync('wrangler.toml','utf8');if(!t.includes('你的KV命名空间ID')){console.error('\\x1b[31m请先清除 wrangler.toml 中的 KV ID!\\x1b[0m');process.exit(1)}\""
+    "prepush": "node -e \"const fs=require('fs');if(fs.existsSync('wrangler.toml')){const t=fs.readFileSync('wrangler.toml','utf8');if(!t.includes('你的KV命名空间ID')&&/id\\s*=\\s*\\\"[0-9a-f]{32}\\\"/.test(t)){console.error('\\x1b[31m警告: wrangler.toml 含真实 KV ID（已 gitignore，请勿强制提交）\\x1b[0m');process.exit(1)}}\""
   },
   "dependencies": {
     "@jitl/quickjs-wasmfile-release-sync": "^0.32.0",
@@ -24,6 +26,7 @@
     "json5": "^2.2.3",
     "jsrsasign": "^11.1.0",
     "lodash": "^4.17.21",
+    "mmdb-lib": "^3.0.5",
     "ms": "^2.1.3",
     "nanoid": "^3.3.3",
     "peggy": "^2.0.1",

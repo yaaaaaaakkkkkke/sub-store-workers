@@ -2,6 +2,13 @@
 
 import { Base64 } from 'js-base64';
 import { installConsoleLogCapture } from '@/utils/debug-logs';
+import { isTruthyEnv } from '@/utils/safe-env';
+import { dispatchNotifications } from '@/utils/notify';
+
+const DEFAULT_FETCH_TIMEOUT_MS = 25000;
+const EDGE_CACHE_TTL_SECONDS = 60;
+const EDGE_CACHE_STALE_SECONDS = 3600;
+const EDGE_CACHE_KEY_PREFIX = 'https://sub-store-edge-cache.internal/';
 
 // 平台检测
 const isQX = false;
@@ -55,14 +62,15 @@ export class OpenAPI {
     }
 
     /** 从 KV 初始化 */
-    async initFromKV(kvBinding) {
+    async initFromKV(kvBinding, { bypassCache = false } = {}) {
         this._kvBinding = kvBinding;
         this._dirty = false;
         this._rootDirty = false;
+        const readOpts = bypassCache ? { type: 'text' } : { type: 'text', cacheTtl: 60 };
 
         // 加载主缓存
         try {
-            const raw = await kvBinding.get(this.name, 'text', { cacheTtl: 60 });
+            const raw = await kvBinding.get(this.name, readOpts);
             if (raw) {
                 this.cache = JSON.parse(raw);
                 if (!isPlainObject(this.cache)) {
@@ -81,7 +89,7 @@ export class OpenAPI {
 
         // 加载根数据
         try {
-            const raw = await kvBinding.get('root', 'text', { cacheTtl: 60 });
+            const raw = await kvBinding.get('root', readOpts);
             if (raw) {
                 this.root = JSON.parse(raw);
                 if (!isPlainObject(this.root)) {
@@ -165,7 +173,7 @@ export class OpenAPI {
         }
     }
 
-    // 通知：日志 + HTTP URL 推送（支持 Bark、Pushover 等）
+    // 通知：日志 + 推送（支持 TG_BOT_TOKEN+TG_CHAT_ID、Shoutrrr telegram:// / bark:// / discord:// 及 HTTP URL 模板）
     notify(title, subtitle = '', content = '', options = {}) {
         const openURL = options['open-url'];
         const mediaURL = options['media-url'];
@@ -175,21 +183,15 @@ export class OpenAPI {
             (mediaURL ? `\n多媒体: ${mediaURL}` : '');
         console.log(`[Notify] ${title}\n${subtitle}\n${content_}`);
 
-        const push = this.workerEnv?.SUB_STORE_PUSH_SERVICE;
-        if (push && /^https?:\/\//.test(push)) {
-            const url = push
-                .replace('[推送标题]', encodeURIComponent(title || 'Sub-Store'))
-                .replace('[推送内容]', encodeURIComponent([subtitle, content_].filter(Boolean).join('\n')));
-            const pushPromise = fetch(url)
-                .then((resp) => {
-                    console.log(`[Push Service] URL: ${url}\nRES: ${resp.status}`);
-                })
-                .catch((e) => {
-                    console.log(`[Push Service] URL: ${url}\nERROR: ${e}`);
-                });
-            // 收集到 pendingPushes，由 ctx.waitUntil 保证完成
+        const promises = dispatchNotifications({
+            title,
+            subtitle,
+            content: content_,
+            env: this.workerEnv || globalThis.__workerEnv || {},
+        });
+        if (promises.length > 0) {
             if (!this.pendingPushes) this.pendingPushes = [];
-            this.pendingPushes.push(pushPromise);
+            this.pendingPushes.push(...promises);
         }
     }
 
@@ -233,6 +235,50 @@ export function ENV() {
     };
 }
 
+function buildEdgeCacheRequest(url, headers = {}) {
+    const ua = headers['user-agent'] || headers['User-Agent'] || '';
+    const key = `${EDGE_CACHE_KEY_PREFIX}${encodeURIComponent(url)}?ua=${encodeURIComponent(ua)}`;
+    return new Request(key, { method: 'GET' });
+}
+
+function shouldUseEdgeFetchCache(method, options) {
+    if (method.toUpperCase() !== 'GET') return false;
+    if (options.encoding === null) return false;
+    if (options.noCache) return false;
+    if (isTruthyEnv(globalThis.__workerEnv?.SUB_STORE_DISABLE_EDGE_CACHE)) {
+        return false;
+    }
+    const headers = options.headers || {};
+    for (const key of Object.keys(headers)) {
+        const lower = key.toLowerCase();
+        if (lower === 'authorization' || lower === 'cookie' || lower === 'private-token') {
+            return false;
+        }
+    }
+    try {
+        const parsed = new URL(options.url);
+        if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+        // GitHub / GitLab API 请求不做边缘缓存，避免 Gist 同步/备份读到旧数据
+        if (
+            parsed.hostname === 'api.github.com' ||
+            parsed.pathname.startsWith('/api/v4/')
+        ) {
+            return false;
+        }
+    } catch {
+        return false;
+    }
+    return typeof caches !== 'undefined' && Boolean(caches?.default);
+}
+
+function getEdgeCacheTtlSeconds() {
+    const raw = Number(globalThis.__workerEnv?.SUB_STORE_EDGE_CACHE_TTL);
+    if (Number.isFinite(raw) && raw >= 5 && raw <= 3600) {
+        return Math.floor(raw);
+    }
+    return EDGE_CACHE_TTL_SECONDS;
+}
+
 export function HTTP(defaultOptions = { baseURL: '' }) {
     const methods = [
         'GET',
@@ -246,14 +292,17 @@ export function HTTP(defaultOptions = { baseURL: '' }) {
     const URL_REGEX =
         /https?:\/\/(www\.)?[-a-zA-Z0-9@:%._+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_+.~#?&//=]*)/;
 
-    function send(method, options) {
+    async function send(method, options) {
         options = typeof options === 'string' ? { url: options } : options;
         const baseURL = defaultOptions.baseURL;
         if (baseURL && !URL_REGEX.test(options.url || '')) {
             options.url = baseURL ? baseURL + options.url : options.url;
         }
         options = { ...defaultOptions, ...options };
-        const timeout = options.timeout;
+        const effectiveTimeout =
+            Number(options.timeout) > 0
+                ? Number(options.timeout)
+                : DEFAULT_FETCH_TIMEOUT_MS;
         const events = {
             ...{
                 onRequest: () => {},
@@ -265,7 +314,33 @@ export function HTTP(defaultOptions = { baseURL: '' }) {
 
         events.onRequest(method, options);
 
-        // 原生 fetch 请求
+        const useEdgeCache = shouldUseEdgeFetchCache(method, options);
+        const edgeCache = useEdgeCache ? caches.default : null;
+        const cacheReq = useEdgeCache
+            ? buildEdgeCacheRequest(options.url, options.headers)
+            : null;
+        let staleFallback = null;
+
+        if (edgeCache && cacheReq) {
+            try {
+                const cached = await edgeCache.match(cacheReq);
+                if (cached) {
+                    const cachedAt = Number(
+                        cached.headers.get('x-substore-cached-at') || 0,
+                    );
+                    const ttlMs = getEdgeCacheTtlSeconds() * 1000;
+                    const payload = await cached.json();
+                    if (cachedAt && Date.now() - cachedAt <= ttlMs) {
+                        return events.onResponse(payload);
+                    }
+                    staleFallback = payload;
+                }
+            } catch {
+                // 缓存读取异常时直接回源，不影响主流程
+            }
+        }
+
+        // 原生 fetch 请求（始终带超时护栏，避免撞 Workers ~90s 隐性截断）
         const controller = new AbortController();
         const fetchOptions = {
             method: method.toUpperCase(),
@@ -303,26 +378,54 @@ export function HTTP(defaultOptions = { baseURL: '' }) {
         });
 
         let timeoutid;
-        const timer = timeout
-            ? new Promise((_, reject) => {
-                  timeoutid = setTimeout(() => {
-                      controller.abort();
-                      events.onTimeout();
-                      return reject(
-                          `${method} URL: ${options.url} exceeds the timeout ${timeout} ms`,
-                      );
-                  }, timeout);
-              })
-            : null;
+        const timer = new Promise((_, reject) => {
+            timeoutid = setTimeout(() => {
+                controller.abort();
+                events.onTimeout();
+                return reject(
+                    `${method} URL: ${options.url} exceeds the timeout ${effectiveTimeout} ms`,
+                );
+            }, effectiveTimeout);
+        });
 
-        return (
-            timer
-                ? Promise.race([timer, worker]).then((res) => {
-                      clearTimeout(timeoutid);
-                      return res;
-                  })
-                : worker
-        ).then((resp) => events.onResponse(resp));
+        try {
+            const resp = await Promise.race([timer, worker]).finally(() => {
+                clearTimeout(timeoutid);
+            });
+
+            if (
+                edgeCache &&
+                cacheReq &&
+                resp.statusCode >= 200 &&
+                resp.statusCode < 300 &&
+                typeof resp.body === 'string' &&
+                resp.body.length > 0 &&
+                resp.body.length <= 2 * 1024 * 1024
+            ) {
+                try {
+                    const cacheResp = new Response(JSON.stringify(resp), {
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Cache-Control': `public, max-age=${EDGE_CACHE_STALE_SECONDS}`,
+                            'x-substore-cached-at': String(Date.now()),
+                        },
+                    });
+                    await edgeCache.put(cacheReq, cacheResp);
+                } catch {
+                    // 边缘缓存写入失败忽略
+                }
+            }
+
+            return events.onResponse(resp);
+        } catch (err) {
+            if (staleFallback) {
+                console.warn(
+                    `[HTTP] 回源失败，已回退边缘缓存: ${options.url} (${err?.message ?? err})`,
+                );
+                return events.onResponse(staleFallback);
+            }
+            throw err;
+        }
     }
 
     const http = {};

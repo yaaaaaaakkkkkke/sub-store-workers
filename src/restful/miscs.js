@@ -17,11 +17,19 @@ import Gist from '@/utils/gist';
 import migrate from '@/utils/migration';
 import env from '@/utils/env';
 import { formatDateTime } from '@/utils';
+import { pickPublicSubStoreEnv, isTruthyEnv } from '@/utils/safe-env';
+import { resolveWorkersCorsPolicy, describeCorsPolicy } from '@/utils/cors';
+import { readAuditLogs, clearAuditLogs } from '@/utils/audit-log';
+import { getMmdbStatus, ensureMmdbLoaded } from '@/utils/geo';
+import { describeStorageStatus } from '@/vendor/storage';
 
 export default function register($app) {
     // utils
     $app.get('/api/utils/env', getEnv); // get runtime environment
     $app.get('/api/utils/worker-status', getWorkerStatus);
+    $app.get('/api/utils/audit-logs', getAuditLogs);
+    $app.delete('/api/utils/audit-logs', deleteAuditLogs);
+    $app.post('/api/utils/mmdb/refresh', refreshMmdb);
     $app.get('/api/utils/backup', gistBackup); // gist backup actions
     $app.get('/api/utils/refresh', refresh);
 
@@ -117,14 +125,9 @@ function getEnv(req, res) {
     // 读取头像，无则使用默认
     const settings = $.read(SETTINGS_KEY) || {};
     const avatarUrl = settings.avatarUrl || DEFAULT_AVATAR;
-    // 暴露 SUB_STORE_* 环境变量，前端依赖 meta.node.env 校验运行环境
+    // 仅暴露白名单内的非敏感 SUB_STORE_* 环境变量，避免泄露路径密码、推送密钥等敏感信息
     const workerEnv = globalThis.__workerEnv || {};
-    const exposedEnv = {};
-    for (const key of Object.keys(workerEnv)) {
-        if (/^SUB_STORE_/.test(key) && typeof workerEnv[key] === 'string') {
-            exposedEnv[key] = workerEnv[key];
-        }
-    }
+    const exposedEnv = pickPublicSubStoreEnv(workerEnv);
     const meta = {
         ...(env.meta || {}),
         worker: {
@@ -158,6 +161,15 @@ function getWorkerStatus(req, res) {
     const workerEnv = globalThis.__workerEnv || {};
     const backendPath = workerEnv.SUB_STORE_FRONTEND_BACKEND_PATH;
     const kv = workerEnv.SUB_STORE_DATA;
+    const requireShareToken = isTruthyEnv(workerEnv.SUB_STORE_REQUIRE_SHARE_TOKEN);
+    let requestOrigin = '';
+    try {
+        requestOrigin = new URL(req.url).origin;
+    } catch {
+        requestOrigin = '';
+    }
+    const corsPolicy = resolveWorkersCorsPolicy(workerEnv, requestOrigin);
+    const storageStatus = describeStorageStatus(workerEnv);
     const dataKeys = {
         subStore: $.cache && Object.keys($.cache).length > 0,
         root: $.root && Object.keys($.root).length > 0,
@@ -168,15 +180,21 @@ function getWorkerStatus(req, res) {
                 status: 'success',
                 data: {
                     runtime: 'Cloudflare Workers',
+                    storage: {
+                        ...storageStatus,
+                        dataKeys,
+                    },
                     kv: {
-                        bound: Boolean(kv?.get && kv?.put),
-                        binding: 'SUB_STORE_DATA',
+                        bound: storageStatus.kvBound || storageStatus.doBound,
+                        binding: storageStatus.binding,
                         dataKeys,
                     },
                     auth: {
                         backendPathConfigured: Boolean(backendPath),
                         managementApiPublic: !backendPath,
+                        requireShareToken,
                     },
+                    cors: describeCorsPolicy(corsPolicy),
                     capabilities: {
                         scriptOperator: {
                             supported: workerEnv.SCRIPT_ENGINE !== 'disabled' && workerEnv.SCRIPT_ENGINE !== 'none',
@@ -190,6 +208,17 @@ function getWorkerStatus(req, res) {
                                 'Run custom JavaScript in an external trusted execution service',
                             ],
                         },
+                        edgeFetchCache: !isTruthyEnv(workerEnv.SUB_STORE_DISABLE_EDGE_CACHE),
+                        embeddedFrontend: typeof workerEnv.ASSETS?.fetch === 'function',
+                        geoip: getMmdbStatus(workerEnv),
+                        notifications: {
+                            telegramConfigured: Boolean(
+                                (workerEnv.TG_BOT_TOKEN && workerEnv.TG_CHAT_ID) ||
+                                    /telegram:\/\//i.test(workerEnv.SUB_STORE_PUSH_SERVICE || ''),
+                            ),
+                            pushServiceConfigured: Boolean(workerEnv.SUB_STORE_PUSH_SERVICE),
+                        },
+                        auditLog: true,
                         gistBackup: true,
                         cron: true,
                         localFileSystem: false,
@@ -201,6 +230,25 @@ function getWorkerStatus(req, res) {
             2,
         ),
     );
+}
+
+async function getAuditLogs(req, res) {
+    const workerEnv = globalThis.__workerEnv || {};
+    const limit = Number(req.query?.limit) || 100;
+    const logs = await readAuditLogs(workerEnv, limit);
+    success(res, { total: logs.length, logs });
+}
+
+async function deleteAuditLogs(_req, res) {
+    const workerEnv = globalThis.__workerEnv || {};
+    await clearAuditLogs(workerEnv);
+    success(res);
+}
+
+async function refreshMmdb(_req, res) {
+    const workerEnv = globalThis.__workerEnv || {};
+    const status = await ensureMmdbLoaded(workerEnv, { force: true });
+    success(res, status);
 }
 
 async function refresh(_, res) {

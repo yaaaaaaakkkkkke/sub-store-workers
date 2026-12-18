@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - '.upstream-sha'
+  pull_request:
+    branches: [main]
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sub-store-workers
+        uses: actions/checkout@v4
+        with:
+          path: sub-store-workers
+
+      - name: Checkout Sub-Store (upstream)
+        uses: actions/checkout@v4
+        with:
+          repository: sub-store-org/Sub-Store
+          path: Sub-Store
+          fetch-depth: 1
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: sub-store-workers/package-lock.json
+
+      - name: Install dependencies
+        working-directory: sub-store-workers
+        run: npm ci
+
+      - name: Run unit tests
+        working-directory: sub-store-workers
+        run: npm test
+
+      - name: Build worker bundle
+        working-directory: sub-store-workers
+        run: npm run build:worker
+
+      - name: Check bundle size
+        working-directory: sub-store-workers
+        run: |
+          BYTES=$(stat -c %s dist/worker.js)
+          GZIP_BYTES=$(gzip -c dist/worker.js | wc -c)
+          KB=$(awk "BEGIN {printf \"%.1f\", $BYTES/1024}")
+          GZIP_KB=$(awk "BEGIN {printf \"%.1f\", $GZIP_BYTES/1024}")
+          echo "worker.js raw: ${KB} KB, gzipped: ${GZIP_KB} KB"
+          HARD_LIMIT=$((10 * 1024 * 1024))
+          if [ "$GZIP_BYTES" -gt "$HARD_LIMIT" ]; then
+            echo "::error::Worker bundle exceeds Cloudflare 10 MiB hard limit"
+            exit 1
+          fi

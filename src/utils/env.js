@@ -1,5 +1,6 @@
 import { version as substoreVersion } from '../../../Sub-Store/backend/package.json';
 import { ENV } from '@/vendor/open-api';
+import { pickPublicSubStoreEnv } from '@/utils/safe-env';
 
 const {
     isNode,
@@ -40,19 +41,13 @@ const envObj = {
     isWorker,
 };
 
-// 注入 SUB_STORE_* 环境变量到 meta.worker.env，供前端读取自定义名称和图标
+// 仅注入白名单内的 SUB_STORE_* 环境变量到 meta.worker.env，避免泄露路径密码和推送密钥
 Object.defineProperty(meta, 'worker', {
     get() {
         const workerEnv = globalThis.__workerEnv || {};
-        const subStoreVars = {};
-        for (const key in workerEnv) {
-            if (typeof workerEnv[key] === 'string' && /^SUB_STORE_/.test(key)) {
-                subStoreVars[key] = workerEnv[key];
-            }
-        }
         return {
             runtime: 'Cloudflare Workers',
-            env: subStoreVars,
+            env: pickPublicSubStoreEnv(workerEnv),
         };
     },
     enumerable: true,

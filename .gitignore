@@ -6,3 +6,4 @@ pages-dist/quickjs.wasm
 .dev.vars
 wrangler.toml
 .upstream/
+frontend-dist/
