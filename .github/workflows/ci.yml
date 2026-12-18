@@ -35,6 +35,13 @@ jobs:
           cache: 'npm'
           cache-dependency-path: sub-store-workers/package-lock.json
 
+      - name: Enable corepack
+        run: corepack enable
+
+      - name: Install upstream deps
+        working-directory: Sub-Store/backend
+        run: pnpm install --no-frozen-lockfile --ignore-scripts
+
       - name: Install dependencies
         working-directory: sub-store-workers
         run: npm ci
