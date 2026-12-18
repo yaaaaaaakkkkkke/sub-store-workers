@@ -7,7 +7,7 @@
 </div>
 
 <p align="center" color="#6a737d">
-Sub-Store 后端的 Cloudflare Workers 移植版
+Sub-Store 前后端一体的 Cloudflare Workers 移植版
 </p>
 
 <p align="center">
@@ -15,350 +15,282 @@ Sub-Store 后端的 Cloudflare Workers 移植版
 <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare">
 </a>
 <br><br>
+<a href="https://github.com/yaaaaaaakkkkkke/sub-store-workers/actions/workflows/ci.yml">
+<img src="https://github.com/yaaaaaaakkkkkke/sub-store-workers/actions/workflows/ci.yml/badge.svg" alt="CI">
+</a>
+<a href="https://github.com/yaaaaaaakkkkkke/sub-store-workers/actions/workflows/sync-upstream.yml">
+<img src="https://github.com/yaaaaaaakkkkkke/sub-store-workers/actions/workflows/sync-upstream.yml/badge.svg" alt="Sync Upstream">
+</a>
+<a href="LICENSE">
+<img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square" alt="License: GPL-3.0">
+</a>
 <a href="mydocs/codemap/project-overview.md">
-<img src="https://img.shields.io/badge/Architecture-Project_Overview-blue?style=flat-square" alt="Project Overview">
+<img src="https://img.shields.io/badge/Architecture-Project_Overview-informational?style=flat-square" alt="Project Overview">
 </a>
 </p>
 
-> **一键部署**：点击上方 **Deploy to Cloudflare** 按钮即可通过 Cloudflare Workers Builds 自动克隆上游 Sub-Store、构建并创建 KV 完成部署（首次部署会自动绑定 `SUB_STORE_DATA` KV）。如需自定义域名或 Pages 部署，请参照下方[手动部署步骤](#部署)。
+> **一键部署**：点击上方 **Deploy to Cloudflare** 按钮即可通过 Cloudflare Workers Builds 自动拉取上游 Sub-Store 后端与官方前端 Release、创建 Durable Object (SQLite) 与 KV 绑定完成部署。部署后请**务必设置访问密码 Secret**（见 [API 鉴权](#4-api-鉴权必做)）。
 >
-> **自动部署**：本仓库已内置 GitHub Actions 工作流，每天自动检测上游 Sub-Store 更新并部署到 Cloudflare。只需配置 Secrets 即可开启，无需本地操作。详见 [GitHub Actions 自动同步上游](#同步更新)。
+> **自动同步上游**：内置 GitHub Actions 工作流每天自动检测上游 Sub-Store 更新、跑测试并部署到 Cloudflare，无需本地操作。详见 [GitHub Actions 自动同步上游](#同步更新)。
 
-## 简介
+## 特性亮点
 
-将 [Sub-Store](https://github.com/sub-store-org/Sub-Store) 完整部署到 Cloudflare Workers（含同域官方前端），无需服务器，免费版可用。
+将 [Sub-Store](https://github.com/sub-store-org/Sub-Store) 完整运行在 Cloudflare Workers 免费版边缘网络，零服务器维护：
 
-- **单 Worker 前后端一体**：通过 Workers Static Assets 自动打包官方 `Sub-Store-Front-End` Release，打开域名即可使用管理界面
-- **强一致持久化**：优先使用 **Durable Objects (SQLite)** 串行存储，解决多实例并发写覆盖与 KV 60s 最终一致性问题；保留 KV 回退与首次启动无损自动迁移
-- **完整功能**：复用原始后端全部业务逻辑（订阅管理、格式转换、下载、预览、QuickJS WASM 脚本沙箱、可选 GeoIP MMDB）
-- **安全加固**：敏感环境变量白名单过滤、CORS 白名单、恒定时间前缀鉴权、可选强制分享令牌模式（`SUB_STORE_REQUIRE_SHARE_TOKEN`）、轻量安全审计日志与 Telegram/Shoutrrr 推送告警
-- **预编译解析器**：peggy 文法在构建时编译，避免运行时 eval()
-
-### 新增可选环境变量说明
-
-| 变量 | 说明 |
-|---|---|
-| `SUB_STORE_CORS_ALLOWED_ORIGINS` | 自定义 CORS 允许源（逗号分隔；默认放行官方前端与当前同源，填 `*` 全放行） |
-| `SUB_STORE_REQUIRE_SHARE_TOKEN` | 设为 `true` 后关闭裸 `/download/*`、`/api/download/*` 公开访问，外部仅能走带 token 的 `/share/*` |
-| `SUB_STORE_DISABLE_EDGE_CACHE` / `SUB_STORE_EDGE_CACHE_TTL` | 控制出站订阅 `caches.default` 边缘缓存（默认 60 秒 + 源站故障回退） |
-| `TG_BOT_TOKEN` + `TG_CHAT_ID` | 原生 Telegram Bot 推送通知（同时支持 `SUB_STORE_PUSH_SERVICE` 填 `telegram://` / `bark://` / `discord://` / HTTP 模板） |
-| `MMDB_COUNTRY_URL` / `MMDB_ASN_URL` | 可选 GeoIP Country / ASN MMDB 下载地址（纯 JS `mmdb-lib` 按需加载并缓存） |
-| `NO_PAGE`（GitHub Actions Secret） | 设为 `true`（或留空 `PAGES_PROJECT_NAME`）跳过 Cloudflare Pages 部署，仅部署单 Worker |
+- **单 Worker 前后端一体**：通过 Workers Static Assets 自动打包最新官方 `Sub-Store-Front-End` Release，直接打开 Worker 域名即可管理订阅（不再依赖 `sub-store.vercel.app`）
+- **Durable Objects (SQLite) 强一致存储**：单实例串行读写，根除多实例并发写覆盖与 KV 60s 最终一致性问题；保留 KV 回退并在首次启动时自动从旧 KV 无损迁移
+- **完整上游业务能力**：复用上游核心逻辑（订阅/组合/文件/分享令牌/Gist 备份/Cron 定时同步），构建时预编译 peggy 文法，QuickJS WASM 沙箱执行 Script Operator/Filter（UTF-8 Base64、YAML、console 桥接）
+- **GeoIP MMDB 支持**：通过纯 JS `mmdb-lib` 按需加载 `MMDB_COUNTRY_URL` / `MMDB_ASN_URL` 并缓存，恢复节点地区/ASN 查询
+- **边缘拉取缓存与超时护栏**：所有出站请求自带 25s 默认超时护栏；订阅拉取支持 `caches.default` 短期缓存与源站故障回退
+- **安全加固与可观测性**：敏感环境变量白名单过滤（`/api/utils/env` 零密钥泄露）、CORS 白名单、恒定时间前缀校验、可选强制分享令牌模式（`SUB_STORE_REQUIRE_SHARE_TOKEN`）、轻量安全审计日志与高频异常自动推送告警
+- **多通道推送通知**：原生支持 Telegram Bot（`TG_BOT_TOKEN` + `TG_CHAT_ID`）、Shoutrrr 风格 URL（`telegram://`、`bark://`、`discord://`）及传统 HTTP 模板
 
 ## 目录
 
-- [部署](#部署)（核心流程，建议从这里开始）
-- [进阶配置 / 平台说明](#进阶配置--平台说明)（推送、环境变量、本地开发等，已折叠）
-- [FAQ](#faq)
+- [快速部署](#部署)
+- [连接与验证](#3-打开前端并验证)
+- [API 鉴权（必做）](#4-api-鉴权必做)
+- [环境变量与管理接口](#环境变量与管理接口)
+- [进阶配置 / 平台说明](#进阶配置--平台说明)
 - [同步更新](#同步更新)
+- [FAQ](#faq)
 - [Surge 面板脚本](#surge-面板脚本)
 - [致谢](#致谢) ｜ [许可证](#许可证)
 
 <details>
-<summary><b>架构说明</b>（如果你只想部署可跳过）</summary>
+<summary><b>架构说明</b>（想快速部署可跳过）</summary>
 
+```text
+sub-store-workers/src/        ← Workers 适配与增强层
+Sub-Store/backend/src/        ← 上游后端源码（构建时按 @/ 别名回退引入）
+frontend-dist/                ← 官方 Sub-Store-Front-End Release（npm run build 自动拉取）
+esbuild.js                    ← 构建桥接（别名解析 / peggy 预编译 / eval 重写 / Node 存根）
 ```
-sub-store-workers/src/        ← Workers 适配层（6 个文件）
-Sub-Store/backend/src/        ← 原始后端源码（直接复用）
-esbuild.js                    ← 构建脚本，通过插件桥接两者
-```
 
-仅替换了平台相关层，核心逻辑零修改：
+核心模块职责：
 
-| Workers 文件 | 作用 |
+| 文件 | 职责 |
 |---|---|
-| `vendor/open-api.js` | KV 替换 fs，fetch 替换 undici |
-| `vendor/express.js` | Workers fetch handler 替换 Node express |
-| `core/app.js` | 导入 Workers 版 OpenAPI |
-| `utils/env.js` | 环境检测 |
-| `restful/token.js` | 允许 Workers 签发 token |
-| `index.js` | Workers 入口 |
+| `src/index.js` | Workers 入口：CORS 白名单、前缀鉴权、Static Assets 前端托管与 SPA 回退、审计日志、Cron 同步，导出 `SubStoreDO` |
+| `src/vendor/store-do.js` | Durable Object (SQLite) 单实例强一致存储 |
+| `src/vendor/storage.js` | 存储适配器：DO 优先、KV 自动回退、首次启动从旧 KV 无损迁移 |
+| `src/vendor/open-api.js` | OpenAPI 适配层、KV/DO 缓存策略、出站超时护栏与 `caches.default` 边缘缓存 |
+| `src/vendor/express.js` | Workers fetch handler → 类 Express 路由适配 |
+| `src/vendor/quickjs-executor.js` | QuickJS WASM 脚本沙箱（func / nodeFunc / content 三模式 + UTF-8 Base64 / YAML / console 桥接） |
+| `src/restful/miscs.js` | `/api/utils/env`、`/api/utils/worker-status`、`/api/utils/audit-logs`、`/api/utils/mmdb/refresh` |
+| `src/restful/token.js` | Workers 版分享 Token 签发与校验 |
+| `src/utils/safe-env.js` | 暴露给前端的 `SUB_STORE_*` 环境变量白名单 |
+| `src/utils/cors.js` | 对齐上游语义的 CORS 白名单策略 |
+| `src/utils/backend-path.js` | 路径前缀归一化与恒定时间比对 |
+| `src/utils/notify.js` | Telegram Bot / Shoutrrr URL / HTTP 模板推送与日志脱敏 |
+| `src/utils/audit-log.js` | 最近 200 条安全审计日志 + 高频 401/403 告警 |
+| `src/utils/geo.js` | 基于 `mmdb-lib` 的 Country / ASN GeoIP 适配层 |
+| `src/utils/rs.js` | 基于 `@noble/hashes` 的同步证书 SHA-256 指纹计算 |
 
-更详细的项目总图见 [`mydocs/codemap/project-overview.md`](mydocs/codemap/project-overview.md)。
+更详细的项目结构见 [`mydocs/codemap/project-overview.md`](mydocs/codemap/project-overview.md)。
 
 </details>
 
+---
+
 ## 部署
 
-> 部署总览：**1.准备 → 2.上传 Workers/Pages → 3.设密码（必做）→ 4.连接前端**
->
-> 为什么两个都要部？`*.workers.dev` 在国内被 GFW 封锁，`*.pages.dev` 走 Cloudflare CDN 通常可直连。
->
-> - **有自定义域名**：只用 Workers 即可
-> - **无自定义域名**：Pages 对外提供 API，Workers 在后台跑 Cron。
+> **默认只需部署一个 Worker**（已内置官方前端 + Durable Object SQLite + Cron 定时同步）。
+> 如有自有域名，在 Cloudflare Dashboard → Workers → Settings → Domains & Routes 绑定自定义域名即可国内直连；若无自定义域名，也可按折叠区说明启用可选的 Cloudflare Pages 入口。
 
-### 1. 克隆仓库
+### 1. 克隆并安装依赖
 
 ```bash
-# 目录结构必须如下：
-# parent/
-#   ├── Sub-Store/          ← 原始后端源码
-#   └── sub-store-workers/  ← 本项目
-
+# 目录结构（若未手动克隆 Sub-Store，npm run build 也会自动浅克隆到 .upstream/Sub-Store）
 git clone https://github.com/sub-store-org/Sub-Store.git
 git clone https://github.com/yaaaaaaakkkkkke/sub-store-workers.git
 
 cd sub-store-workers
 npm install
-```
-
-### 2. 登录 Cloudflare
-
-```bash
 npx wrangler login
 ```
 
-### 3. 创建 KV 命名空间
-
-```bash
-npx wrangler kv namespace create SUB_STORE_DATA
-```
-
-复制配置模板并将返回的 `id` 填入 `wrangler.toml`（本地存在 `wrangler.toml` 时 `npm run dev` / `npm run deploy` 会自动优先使用它，覆盖仓库自带的 `wrangler.jsonc`）：
+### 2. 准备配置文件 & 部署 Worker
 
 ```bash
 cp wrangler.toml.example wrangler.toml
 ```
 
-```toml
-[[kv_namespaces]]
-binding = "SUB_STORE_DATA"
-id = "你的KV命名空间ID"
-```
-
-### 4. 构建 & 部署
-
-**两者都需要部署：**
-
-| 部署方式 | 域名 | 用途 |
-|---|---|---|
-| **Workers** | `*.workers.dev` 或自定义域名 | API + Cron 定时同步 |
-| **Pages** | `*.pages.dev` | API（国内可直连） |
-
-> ⚠️ **执行下方部署命令前，请先确认已完成「1. 克隆仓库」「2. 登录 Cloudflare」「3. 创建 KV 命名空间」三步**，并完整阅读下文「5. 连接前端」「6. API 鉴权」两节。**部署完未设密码前 Worker 是公开的，任何人都能管理你的数据。**
+- **纯新部署**：直接保持 `wrangler.toml` 中的 `SUB_STORE_DO`（Durable Objects SQLite），若不需要 KV 回退可删除 `[[kv_namespaces]]` 段。
+- **老 KV 用户平滑迁移**：保留 `[[kv_namespaces]]` 并填入已有 KV ID；首次请求时会自动把 `sub-store` / `root` / `audit_logs` 无损迁入 `SubStoreDO`（旧 KV 数据原样保留作只读备份）。
 
 ```bash
-# Workers 部署（含 Cron Triggers）
+# 一条命令自动编译后端 + 拉取官方前端 Release + 部署 Worker
 npm run deploy
-
-# Pages 部署（国内可用，一条命令）
-npm run deploy:pages
 ```
 
-> **强烈建议部署后立即设置鉴权密码**，否则任何人都能管理你的 Sub-Store 数据：
->
-> ```bash
-> # Windows
-> npm run rotate-secret
->
-> # Linux / macOS
-> npm run rotate-secret:sh
-> ```
->
-> 脚本会生成随机 URL-safe 密码，写入 Cloudflare Worker Secret，并复制到剪贴板。详细说明见下文“6. API 鉴权”。
+> 本地存在 `wrangler.toml` 时（已被 `.gitignore` 忽略），`npm run dev` 与 `npm run deploy` 会自动优先使用它；否则使用仓库自带的 `wrangler.jsonc`（供一键部署按钮使用）。
 
-> Pages 部署完成后还需要在 Cloudflare Dashboard 中：
->
-> 1. 绑定 KV 命名空间 `SUB_STORE_DATA`
-> 2. 设置鉴权密码 Secret `SUB_STORE_FRONTEND_BACKEND_PATH`
->
-> 详细图文步骤见下文 [6. API 鉴权 → 方式 A.2 Pages 端](#6-api-鉴权强烈建议--已在第-4-步完成可跳过)。配置完成后必须再跑一次 `npm run deploy:pages` 让绑定生效。
+> ⚠️ **部署完未设置密码前，管理 API 处于公开状态**，请立即完成下方 [4. API 鉴权](#4-api-鉴权必做)。
 
-<details>
-<summary><b>自定义域名注意事项（如果你绑定了自有域名）</b></summary>
+### 3. 打开前端并验证
 
-- SSL/TLS 加密模式必须设为 **Full**（Cloudflare Dashboard → 域名 → SSL/TLS → 概述）
-- Cloudflare 免费 SSL 证书只覆盖**一级子域名**（`*.example.com`），不支持多级子域名（如 `a.b.example.com`）
-  - 正确 `substore.example.com`
-  - 错误 `substore.sub.example.com`（会导致 `ERR_CONNECTION_CLOSED`）
-
-</details>
-
-### 5. 连接前端
-
-打开 [Sub-Store 前端](https://sub-store.vercel.app)，后端地址格式：
+直接用浏览器打开你的 Worker 域名（如 `https://sub-store-workers.your.workers.dev/` 或自定义域名），即可加载内置官方前端；在前端「设置 → 后端配置」中填写：
 
 ```text
-你的域名/你的密码
+https://你的域名/你的密码
 ```
 
-例如：
+验证部署状态：
 
 ```text
-https://sub-store-workers.your.workers.dev/aBc123XyZ
-https://sub-store.your.pages.dev/aBc123XyZ
+GET https://你的域名/你的密码/api/utils/worker-status
 ```
 
-> 注意：**末尾的 `/密码` 不能省略**，否则 `/api/...` 会全部 401。
-
-部署完后访问 `https://你的域名/你的密码/api/utils/worker-status`，应返回：
+预期返回关键字段：
 
 ```json
-{ "kv": { "bound": true }, "auth": { "backendPathConfigured": true } }
+{
+  "status": "success",
+  "data": {
+    "runtime": "Cloudflare Workers",
+    "storage": { "engine": "durable-object", "doBound": true, "kvBound": true },
+    "auth": { "backendPathConfigured": true, "managementApiPublic": false, "requireShareToken": false },
+    "cors": { "mode": "allowlist" },
+    "capabilities": {
+      "embeddedFrontend": true,
+      "scriptOperator": { "supported": true, "engine": "quickjs" },
+      "edgeFetchCache": true,
+      "auditLog": true
+    }
+  }
+}
 ```
 
-### 6. API 鉴权（强烈建议 / 已在第 4 步完成可跳过）
+### 4. API 鉴权（必做）
 
-> 默认 API 无密码保护。**不设密码任何人都能管理你的订阅**。第 4 步执行 `npm run rotate-secret` 已经设过的话，可以跳过本节。
+推荐用 **Cloudflare Worker Secret** 存储路径密码 `SUB_STORE_FRONTEND_BACKEND_PATH`（**切勿**明文写进 `wrangler.toml [vars]`，否则既可能随提交泄露，也会在每次 deploy 时覆盖 Secret）。
 
-> 推荐使用 **Worker / Pages Secret**（加密存储）。**不要**写到 `wrangler.toml [vars]` 里——那里是明文，会随 commit 泄漏，并且 `wrangler deploy` 会用它覆盖同名 Secret，与下面的流程冲突。
-
-#### 方式 A（推荐）：使用 Cloudflare Secret
-
-##### A.1 Workers 端（项目自带脚本）
-
-仓库提供了密钥轮换脚本，一行命令完成生成 + 写入 + 复制到剪贴板：
+#### 方式 A（推荐）：一键生成并写入 Secret
 
 ```bash
-# Windows
-npm run rotate-secret
-
 # Linux / macOS
 npm run rotate-secret:sh
+
+# Windows PowerShell
+npm run rotate-secret
 ```
 
-脚本会：
+脚本会用加密随机数生成 32 位 URL-safe 密码（自动加 `/` 前缀），直接通过管道写入 Worker Secret 并复制到剪贴板（密码不落盘、不回显）。
 
-- 用加密随机数生成 32 位 URL-safe 密码
-- 自动加 `/` 前缀
-- 通过管道写入 Cloudflare Worker Secret `SUB_STORE_FRONTEND_BACKEND_PATH`（密码不落盘、不显示在屏幕、不进入 shell 历史）
-- 复制到剪贴板，方便粘贴到前端配置
-
-执行成功后，请同步更新：
-
-1. 前端后端地址：`https://xxx.workers.dev<剪贴板里的新密码>`
-2. 如果使用 GitHub Actions 自动部署，还要更新仓库 Secret（如 `SUB_STORE_PASSWORD_VALUE`）
-
-> 用完后建议清空剪贴板：
-> - PowerShell：`Set-Clipboard -Value $null`
-> - macOS：`pbcopy </dev/null`
-> - Linux：`wl-copy --clear` 或 `xsel --clipboard --clear`
-
-也可以手动设置（提示输入时填带 `/` 开头的密码）：
+也可手动写入（输入时带 `/` 前缀，如 `/aBc123XyZ`）：
 
 ```bash
 npx wrangler secret put SUB_STORE_FRONTEND_BACKEND_PATH
 ```
 
-##### A.2 Pages 端（在 Dashboard 配置）
+> 若启用了 GitHub Actions 自动同步且希望健康检查精确验证 `/api/utils/worker-status`，请把同一个值填到仓库 Secret `SUB_STORE_FRONTEND_BACKEND_PATH`。
 
-`wrangler.toml` 的 `[[kv_namespaces]]` 与 `[vars]` **只对 Workers 生效**。Pages 项目必须在 Cloudflare Dashboard 单独绑定 KV 与设置密码，否则 API 会因为缺少 KV 而 500，且任何人都可访问管理 API。
+> **分享链接说明**：
+> - 默认情况下，`/download/*` 与 `/share/*?token=...` 对客户端开放；订阅列表中的“分享”按钮在通过密码前缀访问时自动启用。
+> - 如需关闭裸 `/download/*` 公开拉取、强制外部仅能使用带有效期的 `/share/*?token=...`，将 `SUB_STORE_REQUIRE_SHARE_TOKEN` 设为 `true` 即可。
 
-**① 进入 Workers & Pages，点击 sub-store 项目**
+<details>
+<summary><b>自定义域名注意事项</b></summary>
 
-![进入项目](png/1.png)
+- SSL/TLS 加密模式必须设为 **Full**（Cloudflare Dashboard → 域名 → SSL/TLS → 概述）
+- Cloudflare 免费 SSL 证书仅覆盖**一级子域名**（`substore.example.com` ✅，`a.b.example.com` ❌）
+- 如不希望在 `wrangler.toml` 里写死域名，直接在 Dashboard 的 Workers → Domains & Routes 绑定即可，后续可随时更换
 
-**② 进入 设置 → 绑定，点击 + 添加 KV 命名空间**
+</details>
 
-![添加绑定](png/2.png)
+<details>
+<summary><b>可选：同时部署 Cloudflare Pages（仅无自有域名时需要）</b></summary>
 
-**③ 选择 KV 命名空间**
+如果既没有自有域名、当前网络又无法直连 `*.workers.dev`，可以额外部署一个 Pages 项目作纯后端入口（Pages 不支持 Durable Object 类定义，需在 Dashboard 手动绑定 KV `SUB_STORE_DATA` 和 Secret `SUB_STORE_FRONTEND_BACKEND_PATH`）：
 
-![选择 KV](png/3.png)
-
-**④ 变量名填 `SUB_STORE_DATA`，选择对应 KV，保存**
-
-![保存绑定](png/4.png)
-
-**⑤ 进入 设置 → 变量和机密，点击 + 添加**
-
-![添加变量](png/5.png)
-
-**⑥ 变量名填 `SUB_STORE_FRONTEND_BACKEND_PATH`，值填 `/你的密码`（必须带 `/` 开头），类型选 Secret（加密），保存**
-
-![填写变量](png/6.png)
-
-> 保存后必须重新部署 `npm run deploy:pages` 才能生效。
-
-> Pages 不能跨项目共享 Worker Secret，建议把 Workers 与 Pages 的 `SUB_STORE_FRONTEND_BACKEND_PATH` 设为同一个值，方便前端切换。
-
-#### 方式 B（不推荐）：使用 `wrangler.toml [vars]` 明文变量
-
-```toml
-[vars]
-SUB_STORE_FRONTEND_BACKEND_PATH = "/你的密码"
+```bash
+# 默认项目名 sub-store，可通过环境变量指定
+PAGES_PROJECT_NAME=my-sub-store npm run deploy:pages
 ```
 
-> 仅在临时调试时使用。明文写仓库文件容易随 commit 泄漏；同时 `wrangler deploy` 会用它覆盖 Secret，破坏方式 A 的 CI/Secret 流程。生产环境请使用方式 A。
+Dashboard 绑定步骤（设置 → 绑定 / 变量和机密）：
 
-> 分享链接（download/preview）不受鉴权影响，无需密码即可访问。
+1. 添加 KV 绑定：变量名 `SUB_STORE_DATA`
+2. 添加加密 Secret：`SUB_STORE_FRONTEND_BACKEND_PATH` = `/你的密码`
+3. 保存后重新执行一次 `npm run deploy:pages` 使绑定生效
 
-> **分享按钮**：订阅列表里的“分享”按钮仅在通过密码前缀访问时显示（与上游 Docker/Node 部署的 `be_merge` 行为一致），未配置密码前缀的部署不会显示分享按钮。
+![进入项目](png/1.png)
+![添加绑定](png/2.png)
+![选择 KV](png/3.png)
+![保存绑定](png/4.png)
+![添加变量](png/5.png)
+![填写变量](png/6.png)
+
+</details>
+
+---
+
+## 环境变量与管理接口
+
+### 环境变量一览
+
+| 分类 | 变量名 | 说明 | 推荐存储方式 |
+|---|---|---|---|
+| **安全与鉴权** | `SUB_STORE_FRONTEND_BACKEND_PATH` | 管理 API 路径前缀密码（必须以 `/` 开头，如 `/aBc123`） | Worker Secret |
+| | `SUB_STORE_CORS_ALLOWED_ORIGINS` | 允许跨域的 Origin 列表（逗号分隔）；默认放行官方前端与当前同源，填 `*` 全放行 | Vars |
+| | `SUB_STORE_REQUIRE_SHARE_TOKEN` | 设为 `true` 禁用裸 `/download/*` 公开访问，外部强制走 `/share/*?token=...` | Vars |
+| **功能与显示** | `SCRIPT_ENGINE` | 脚本引擎，默认 `quickjs`（WASM 沙箱）；设为 `disabled` 关闭 | Vars |
+| | `SUB_STORE_BACKEND_CUSTOM_NAME` | 前端显示的后端名称（默认 `Workers`） | Vars |
+| | `SUB_STORE_BACKEND_CUSTOM_ICON` | 前端显示的后端图标 URL | Vars |
+| **通知告警** | `TG_BOT_TOKEN` + `TG_CHAT_ID` | 原生 Telegram Bot 推送（同步状态 + 高频 401/403 安全告警） | Worker Secret |
+| | `SUB_STORE_PUSH_SERVICE` | 通用推送地址，支持 `telegram://token@telegram?chats=id`、`bark://key@api.day.app`、`discord://token@id` 或含 `[推送标题]`/`[推送内容]` 的 HTTP URL（多条可换行分隔） | Worker Secret |
+| **缓存与 GeoIP** | `SUB_STORE_DISABLE_EDGE_CACHE` | 设为 `true` 关闭出站订阅 `caches.default` 边缘缓存 | Vars |
+| | `SUB_STORE_EDGE_CACHE_TTL` | 出站订阅边缘缓存 TTL（秒，范围 5–3600，默认 60；回源失败时自动回退陈旧缓存） | Vars |
+| | `MMDB_COUNTRY_URL` / `MMDB_ASN_URL` | 可选 GeoIP Country / ASN `.mmdb` 下载 URL（也兼容 `SUB_STORE_MMDB_*_URL`） | Vars |
+
+> `/api/utils/env` 仅暴露白名单内的非敏感显示字段（如名称/图标/Cron），绝不回显路径密码、推送密钥或 Token。
+
+### 新增运维管理接口（均需携带路径前缀密码）
+
+| 接口 | 方法 | 说明 |
+|---|---|---|
+| `/api/utils/worker-status` | `GET` | 查看存储引擎（DO/KV）、鉴权状态、CORS 策略、内嵌前端、QuickJS、GeoIP、通知状态 |
+| `/api/utils/audit-logs?limit=100` | `GET` | 查询最近安全审计日志（滚动保留 200 条，含 IP/国家/ASN/脱敏路径，记录 401/403、无效分享令牌与管理写操作） |
+| `/api/utils/audit-logs` | `DELETE` | 清空安全审计日志 |
+| `/api/utils/mmdb/refresh` | `POST` | 手动强制刷新 GeoIP Country / ASN MMDB 缓存 |
 
 ---
 
 ## 进阶配置 / 平台说明
 
 <details>
-<summary><b>本地开发</b></summary>
+<summary><b>本地开发与测试</b></summary>
 
 ```bash
+# 运行全部单元测试（Mocha + Chai）
+npm test
+
+# 仅构建 Worker 后端产物（跳过前端下载）
+npm run build:worker
+
+# 仅拉取/更新官方前端 Release（可用 SUB_STORE_FRONTEND_TAG 指定版本）
+npm run build:frontend
+
+# 本地启动 Wrangler 开发服务器（默认 http://127.0.0.1:8787）
 npm run dev
 ```
 
-访问 `http://127.0.0.1:3000`。
-
 </details>
 
 <details>
-<summary><b>推送通知（Bark / Pushover）</b></summary>
+<summary><b>存储引擎说明（Durable Objects SQLite & KV 迁移）</b></summary>
 
-支持 HTTP URL 推送方式。在 `wrangler.toml` 中配置：
-
-```toml
-[vars]
-SUB_STORE_PUSH_SERVICE = "https://api.day.app/你的BarkKey/[推送标题]/[推送内容]"
-```
-
-Pages 需要在 Dashboard 手动添加同名环境变量。不支持 shoutrrr（命令行工具）。
-
-</details>
-
-<details>
-<summary><b>环境变量一览</b></summary>
-
-| 变量 | 说明 | 必填 |
-|---|---|---|
-| `SUB_STORE_FRONTEND_BACKEND_PATH` | API 路径前缀密码，推荐用 Worker Secret 管理 | 否（生产环境必设） |
-| `SUB_STORE_PUSH_SERVICE` | HTTP URL 推送地址 | 否 |
-| `SCRIPT_ENGINE` | 默认启用 QuickJS WASM 沙箱执行 Script Operator；设为 `disabled` 可关闭 | 否 |
-
-</details>
-
-<details>
-<summary><b>状态检查接口 / Script Operator 限制</b></summary>
-
-```text
-https://你的域名/你的密码/api/utils/worker-status
-```
-
-返回字段说明：
-
-- `kv.bound`：是否已正确绑定 KV
-- `auth.backendPathConfigured`：是否已配置鉴权
-- `auth.managementApiPublic`：管理 API 是否处于公开状态
-- `capabilities`：当前部署支持/不支持的能力（脚本操作、Gist 备份、Cron 等）
-
-**脚本操作（Script Operator）**：Cloudflare Workers 禁止 `eval` / `new Function`，本仓库通过 QuickJS WASM 沙箱执行 Script Operator，**默认启用**，无需额外配置。如需关闭，可在 `wrangler.toml [vars]` 设置 `SCRIPT_ENGINE = "disabled"`。
-
-</details>
-
-<details>
-<summary><b>esbuild 插件</b></summary>
-
-| 插件 | 作用 |
-|---|---|
-| `路径别名解析` | 解析 `@/` 导入，优先 Workers 覆盖 |
-| `eval 重写` | 将 eval() 调用替换为静态表达式 |
-| `peggy 预编译` | 构建时编译 PEG 文法，消除运行时 eval |
-| `Node 模块存根` | 存根 fs/crypto 等不可用模块 |
+- **首选 Durable Objects (SQLite)**：配置 `SUB_STORE_DO` 绑定后，所有数据通过单实例 `SubStoreDO('primary')` 串行读写，避免多实例并发覆盖与 KV 60s 最终一致性问题，且 Cloudflare Workers 免费版即可使用 SQLite-backed DO。
+- **平滑迁移**：同时保留 `SUB_STORE_DO` 与旧 `SUB_STORE_DATA` KV 绑定上线后，首次请求会自动将 KV 中的 `sub-store`、`root`、`audit_logs` 拷贝入 DO 并写入 `__migrated_from_kv_v1` 标记；旧 KV 数据保持原样不删除。确认迁移无误后可随时移除旧 KV 绑定。
+- **纯 KV 回退**：未绑定 `SUB_STORE_DO`（如 Cloudflare Pages）时自动回退 KV；管理 API、带前缀请求与 `/share/` 会跳过 KV 60s 边缘缓存，写操作同步落盘后再返回响应。
 
 </details>
 
 <details>
 <summary><b>Cron 定时同步</b></summary>
 
-Workers 版内置了 Cron Trigger，默认每天 **23:55（北京时间）** 自动同步 artifacts 到 Gist。
+Workers 内置 Cron Trigger，默认每天 **UTC 15:55（北京时间 23:55）** 自动同步开启了同步的 Artifacts 与 Gist 备份。
 
 可在 `wrangler.toml` 修改频率：
 
@@ -367,67 +299,77 @@ Workers 版内置了 Cron Trigger，默认每天 **23:55（北京时间）** 自
 crons = ["55 15 * * *"]  # UTC 时间，+8 即北京时间
 ```
 
-> 前提：在前端 Settings 中配置好 GitHub 用户名和 Gist Token。
+> 前提：在前端「设置」中配置好 GitHub 用户名与 Gist Token。
 
 </details>
 
 <details>
-<summary><b>KV 读写优化</b></summary>
-
-Cloudflare KV 免费额度：读 10 万次/天，**写 1000 次/天**。
-
-本项目已实现两层优化：
-
-- **脏标记**：仅在调用 `$.write()` / `$.delete()` 时标记脏位，纯读请求不触发写入
-- **内容对比**：写入前将当前数据与加载时的快照对比，内容相同则跳过写入（防止 `$.write()` 写回相同数据）
-- **边缘缓存**：KV 读取设置 60 秒 `cacheTtl`，短时间内多次请求命中边缘缓存，不计入 KV 读次数
-
-| 操作 | KV 读 | KV 写 |
-|---|---|---|
-| 打开前端浏览数据（~8 个请求） | 1 次（其余命中缓存） | 0 次 |
-| 修改订阅/设置 | 0~1 次 | 1 次 |
-| Cron 定时同步 | 1 次 | 1 次 |
-
-个人使用完全不用担心超额。
-
-</details>
-
-<details>
-<summary><b>Workers 平台限制 / 不支持的功能</b></summary>
-
-### 平台限制
+<summary><b>Workers 平台限制与已知差异</b></summary>
 
 | 限制 | 说明 |
 |---|---|
-| **CPU 时间** | 免费版 10 ms / 请求，付费版默认 30 s（`limits.cpu_ms` 可调至 5 min）。注意这是 **CPU 时间不是墙钟时间** —— 墙钟时长本身不限，客户端保持连接就能继续处理，等待慢响应几乎不消耗 CPU |
-| **subrequest 数量** | 免费版 50 个外部请求 / 次调用；付费版默认 10,000，可提至 1000 万 |
-| **隐性超时** | 官方未给 subrequest 定义超时，但社区报告存在未文档化的 ~90 秒截断；经 CDN 代理时另有 524（125 秒 Proxy Read Timeout）。建议自行加 `AbortSignal.timeout()` 控制失败行为，而不是被动等截断 |
-| **出站 IP 为境外** | 从 Cloudflare 节点拉取订阅，部分限制国内 IP 的订阅源无法拉取 |
-| **推送通知** | 仅支持 HTTP URL 方式（Bark、Pushover 等），不支持 shoutrrr |
+| **CPU 时间** | 免费版 10 ms / 请求，付费版默认 30 s（`limits.cpu_ms` 可调至 5 min）。注意等待慢响应的网络 IO 不计入 CPU 时间 |
+| **subrequest 数量** | 免费版 50 个外部请求 / 次调用；付费版 10,000+ |
+| **出站超时** | 本项目已为所有出站 `fetch` 加上 25 s 默认超时护栏，并在源站短暂异常时自动回退最近成功的边缘缓存 |
+| **出站 IP 为境外** | 从 Cloudflare 边缘节点拉取订阅，限制仅中国大陆 IP 访问的机场源无法直接拉取 |
+| **自定义 SOCKS/HTTP 代理** | 暂不支持在 Workers 内经第三方代理转发拉取订阅（如有需求建议使用 VPS/Docker 版） |
+| **QuickJS 脚本沙箱** | 支持 `async/await`、UTF-8 `b64d/b64e`、`Buffer.from`、`yaml`/`ProxyUtils.yaml`、`console`；不支持 Node 原生 `fs`/`require` 任意 npm 包 |
 
-> 如果你的订阅源限制国内 IP 访问，建议使用 VPS 自建 Node.js 版本。
+</details>
 
-### Node 版有、Workers 版没有的功能
+---
 
-分两类：受运行时限制**确实无法实现**的，和技术上可行但**尚未实现**的。
+## 同步更新
 
-**受运行时限制**
+<details>
+<summary><b>手动更新</b></summary>
 
-| 功能 | 原因 |
+```bash
+# 更新上游源码（如本地独立克隆了 ../Sub-Store）
+cd Sub-Store && git pull
+
+# 更新本项目并重新构建部署（Worker Secret 不会被覆盖）
+cd ../sub-store-workers && git pull && npm run deploy
+```
+
+</details>
+
+<details>
+<summary><b>GitHub Actions 自动同步上游（推荐）</b></summary>
+
+仓库内置两个工作流：
+- `.github/workflows/ci.yml`：每次 Push / PR 自动运行单元测试、构建与包体积检查。
+- `.github/workflows/sync-upstream.yml`：每天 **00:00（北京时间）** 自动检测上游 Sub-Store 更新 → 跑上游及 Workers 单测 → 构建后端与最新官方前端 → 部署 Workers（按需部署 Pages）→ 健康检查 → 提交 `.upstream-sha` 并推送通知。
+
+#### 1. 创建 Cloudflare API Token
+
+进入 [Cloudflare API Tokens](https://dash.cloudflare.com/profile/api-tokens) → Create Token → **Custom Token**，勾选：
+
+| 资源 | 权限 |
 |---|---|
-| shoutrrr 推送 | 需要 `child_process` 执行命令行工具，Workers 无法运行外部进程。（shoutrrr 支持的 Telegram / Discord / Slack 等本身都是 HTTP API，按其 URL scheme 重新实现是可行的） |
+| Account → Workers 脚本 | 编辑 |
+| Account → Workers KV 存储 | 编辑 |
+| Account → Cloudflare Pages | 编辑（如开启 Pages 部署） |
+| User → 用户详细信息 | 读取 |
 
-**尚未实现（技术上可行）**
+#### 2. 配置 GitHub Repository Secrets
 
-| 功能 | 可行路径 |
-|---|---|
-| 自定义 HTTP/SOCKS5 代理 | `cloudflare:sockets` 的 `connect()` 可对任意外部主机建立出站 TCP 连接并支持 `startTls()`，可用纯 JS 实现代理客户端。注意：必须在 handler 内创建（不能在全局作用域），且不能连 Cloudflare IP 段、私有 IP、端口 25 |
-| 前端静态文件托管 | 不需要 `fs` —— Workers 原生支持 Static Assets（`[assets]` 配置 + `run_worker_first` 让 `/api/*` 先走 Worker），或直接用 Pages 托管前端 |
-| 前端代理中间件 | `http-proxy-middleware` 是 Node 库，但代理功能本身在 Workers 里就是 `fetch(newUrl, request)` |
-| MMDB IP 查询 / 定时下载 | MMDB 格式是二分查找树、支持随机访问，不需整体加载：存 R2 + range read 即可；`fs.writeFile` → R2 put，Cron 已在用 |
-| `DATA_URL` 启动恢复 | 本项目存储本来就走 KV 而非 fs，覆写为写 KV 即可 |
-| Gist 备份定时下载 | `scheduled()` 已在用（见 Cron 同步），加一个下载分支即可。手动触发目前可用 |
-| `ip-flag-node.js` 脚本 | 依赖本地 MMDB；当前用 `ip-flag.js`（HTTP API）替代，MMDB 改走 R2 后即可支持 |
+进入仓库 `Settings → Secrets and variables → Actions → Repository secrets`：
+
+| Secret 名称 | 必填 | 说明 |
+|---|---|---|
+| `CLOUDFLARE_API_TOKEN` | 是 | 上一步创建的 Cloudflare API Token |
+| `CLOUDFLARE_ACCOUNT_ID` | 是 | Cloudflare Account ID |
+| `KV_NAMESPACE_ID` | 是 | KV 命名空间 ID（用于迁移/回退） |
+| `WORKERS_SUBDOMAIN` | 是 | Workers 子域名（`sub-store-workers.<子域名>.workers.dev`） |
+| `NO_PAGE` | 否 | 设为 `true` 跳过 Pages 部署（仅部署单 Worker，推荐） |
+| `PAGES_PROJECT_NAME` | 否 | 仅当 `NO_PAGE` 不为 `true` 时生效，如 `sub-store` |
+| `SUB_STORE_FRONTEND_BACKEND_PATH` | 否 | 填写后健康检查会深度校验 `/api/utils/worker-status`（含存储与鉴权状态） |
+| `BARK_KEY` | 否 | Bark 推送 Key，用于同步成功/失败通知 |
+
+#### 3. 手动触发验证
+
+进入仓库 **Actions → Sync Upstream Sub-Store → Run workflow**，勾选 `force = true` 运行一次即可验证全链路。
 
 </details>
 
@@ -438,126 +380,20 @@ Cloudflare KV 免费额度：读 10 万次/天，**写 1000 次/天**。
 <details>
 <summary><b>常见问题</b></summary>
 
+**Q: 打开 Worker 域名后，前端里的后端地址应该填什么？**
+A: 填 `https://你的域名/你的密码`（末尾带设置的 `SUB_STORE_FRONTEND_BACKEND_PATH`），或直接访问 `https://你的域名/?api=https://你的域名/你的密码` 一键配置。
+
+**Q: 忘了设置的路径密码怎么办？**
+A: Cloudflare Secret 无法查看明文，直接运行 `npm run rotate-secret:sh`（Windows 用 `npm run rotate-secret`）重置即可。
+
+**Q: 老版本 KV 升级到 Durable Objects 会丢数据吗？**
+A: 不会。只要保留 `SUB_STORE_DATA` KV 绑定，首次访问会自动把旧数据拷贝到 `SubStoreDO`（SQLite），且不会删除旧 KV 数据；建议大版本升级前仍在前端导出一次 JSON 或 Gist 备份。
+
 **Q: 前端提示 `找不到 Sub-Store Artifacts Repository`**
-A: 正常现象，你还没创建同步配置。创建第一个同步后会自动生成。
+A: 正常现象，尚未创建任何同步配置。在「同步」页新增第一条同步配置后会自动创建。
 
-**Q: 拉取订阅超时**
-A: Workers 的墙钟时长本身不限，但有两个实际约束：一是 **CPU 时间**（免费版 10 ms / 请求，付费版默认 30 s，可用 `limits.cpu_ms` 调至 5 min），节点特别多的订阅解析可能撑不住；二是 subrequest 存在未文档化的 ~90 秒截断。可先换一个订阅链接排除源站问题，节点量大的话考虑升级到付费版并调高 `cpu_ms`。
-
-**Q: 某些订阅源返回空或报错**
-A: Workers 出站 IP 为境外 Cloudflare 节点，部分限制国内 IP 的订阅源无法拉取。
-
-**Q: 如何更新到最新版？**
-A: 见下方「同步更新」章节。
-
-**Q: 忘了设置的密码怎么办？**
-A: Worker Secret 在 Dashboard 看不到原文，无法找回。直接 `npm run rotate-secret` 重置即可。
-
-</details>
-
----
-
-## 同步更新
-
-<details>
-<summary><b>更新 sub-store-workers（本项目）</b></summary>
-
-```bash
-cd sub-store-workers
-git pull
-npm run deploy
-```
-
-> Worker Secret 不会被 deploy 覆盖，密码保持不变。
-
-</details>
-
-<details>
-<summary><b>更新 Sub-Store 原始仓库</b></summary>
-
-当原始仓库有新版本时，手动执行：
-
-```bash
-cd Sub-Store
-git pull
-
-cd ../sub-store-workers
-npm run deploy
-```
-
-esbuild 构建时会从 `Sub-Store/backend/src/` 读取最新源码，重新 build 即可包含新功能。
-
-</details>
-
-<details>
-<summary><b>GitHub Actions 自动同步上游（推荐）</b></summary>
-
-仓库内置了 `.github/workflows/sync-upstream.yml` 工作流，每天自动检测 Sub-Store 上游更新并部署。QuickJS Script Operator 默认启用，同时工作流会自动通过 Cloudflare API 为 Pages 项目设置 `SCRIPT_ENGINE` 环境变量，无需手动配置。
-
-#### 工作流程
-
-```
-每天 00:00（北京时间）自动触发
-  ↓
-拉取上游最新 commit，对比已部署版本
-  ↓ 有更新
-安装依赖 → 运行上游测试套件
-  ↓ 测试通过
-构建 → 部署 Workers → 部署 Pages → 健康检查
-  ↓ 全部成功
-记录已部署版本 + Bark 通知
-
-任何环节失败 → Bark 通知"同步失败"，线上版本不受影响
-```
-
-#### 配置步骤
-
-**1. 创建 Cloudflare API Token**
-
-打开 [Cloudflare API Tokens](https://dash.cloudflare.com/profile/api-tokens) → Create Token → **Custom Token**，添加以下权限：
-
-| 资源 | 权限 | 级别 |
-|---|---|---|
-| Account → Workers 脚本 | 编辑 | 你的账号 |
-| Account → Cloudflare Pages | 编辑 | 你的账号 |
-| Account → Workers KV 存储 | 编辑 | 你的账号 |
-| User → 用户详细信息 | 读取 | -- |
-
-Account Resources 选择 **Include → 你的账号**。
-
-**2. 添加 GitHub Repository Secrets**
-
-打开仓库 Settings → Secrets and variables → Actions → New repository secret，依次添加：
-
-| Secret 名称 | 值 | 说明 |
-|---|---|---|
-| `CLOUDFLARE_API_TOKEN` | 上一步创建的 Token | Cloudflare 部署认证 |
-| `CLOUDFLARE_ACCOUNT_ID` | 你的 Account ID | Cloudflare Dashboard 首页右侧可见 |
-| `KV_NAMESPACE_ID` | KV 命名空间 ID | 创建 KV 时返回的 id |
-| `PAGES_PROJECT_NAME` | Pages 项目名 | 例如 `sub-store` |
-| `WORKERS_SUBDOMAIN` | Workers 子域名 | 例如 `sub-store2`（即 `*.sub-store2.workers.dev` 中的部分）|
-| `BARK_KEY` | Bark 推送 Key | 可选，用于成功/失败通知 |
-
-**3. 手动触发验证**
-
-打开仓库 Actions 页面 → Sync Upstream Sub-Store → Run workflow → 勾选 `force = true` → Run。
-
-全部绿色即配置成功，之后每天自动运行。
-
-#### 风险与失败场景
-
-| 场景 | 后果 | 处理方式 |
-|---|---|---|
-| **上游测试未通过** | 不会部署，线上不受影响 | 等上游修复后下次自动重试 |
-| **构建失败**（上游引入了 Workers 不兼容的 API） | 不会部署 | 需要手动适配 `src/` 覆盖层，提 issue |
-| **Cloudflare API 超时/限流** | 部署中断 | 下次自动重试 |
-| **API Token 过期或权限不足** | 部署失败 | 重新创建 Token 并更新 GitHub Secret |
-| **上游大版本重构**（目录结构变化） | 构建失败 | 需要手动更新 esbuild 配置 |
-| **健康检查失败** | Workers/Pages 已部署但版本标记不更新 | 手动检查线上是否正常 |
-
-> **安全提示**：Cloudflare API Token 和 Account ID 请通过 GitHub Secrets 管理，**不要**写入任何文件或提交到仓库。
-
-> **手动触发**：任何时候都可以在 Actions 页面手动 Run workflow，`force = true` 会跳过版本检查强制部署。
+**Q: 某些订阅源拉取超时或返回空？**
+A: Workers 节点位于境外，部分限制大陆 IP 的订阅源会拒访；若节点数极多触发免费版 10ms CPU 限制，可升级 Workers 付费版并适当提高 `limits.cpu_ms`。
 
 </details>
 
@@ -568,42 +404,21 @@ Account Resources 选择 **Include → 你的账号**。
 <details>
 <summary><b>展开查看</b></summary>
 
-`surge/` 目录下提供了一个 Surge Panel 脚本，可在 Surge 面板中实时监控 Cloudflare Workers 用量。
+`surge/` 目录下提供了一个 Surge Panel 脚本，可在 Surge 面板中实时监控 Cloudflare Workers 用量（请求数、KV 读写、Sub-Store 订阅数与版本）。
 
-### 功能
+模块地址：
 
-- Workers / Pages 请求次数及占比
-- KV 读写次数
-- Sub-Store 订阅数量、后端版本（可选）
-- 中英文切换
-
-### 使用方式
-
-在 Surge 中安装模块：
-
-```
+```text
 https://raw.githubusercontent.com/yaaaaaaakkkkkke/sub-store-workers/main/surge/SubStorePanel.sgmodule
 ```
-
-安装后编辑模块参数填入：
 
 | 参数 | 说明 |
 |---|---|
 | `ID` | Cloudflare Account ID |
-| `Token` | Cloudflare API Token |
+| `Token` | 具备 `Account Analytics: Read` 权限的 Cloudflare API Token |
 | `Limit` | 每日请求额度，默认 `100000` |
 | `SubStoreURL` | Sub-Store 后端地址（可选，如 `https://example.com/your-path`） |
-| `Lang` | 语言，`en` 或 `cn`，默认 `en` |
-
-### API Token 权限
-
-在 [Cloudflare API Tokens](https://dash.cloudflare.com/profile/api-tokens) 页面创建 **Custom Token**，只需开启 **1 个权限**：
-
-| 权限 | 级别 |
-|---|---|
-| Account Analytics | Read |
-
-建议过期时间选「无过期时间」。
+| `Lang` | `en` 或 `cn`，默认 `en` |
 
 </details>
 
@@ -611,10 +426,10 @@ https://raw.githubusercontent.com/yaaaaaaakkkkkke/sub-store-workers/main/surge/S
 
 ## 致谢
 
-基于 [Sub-Store](https://github.com/sub-store-org/Sub-Store) 项目，感谢原作者及所有贡献者。
-
-QuickJS WASM Script Operator 适配来自用户 PR，贡献者：`0xPoker`。
+- 基于 [Sub-Store](https://github.com/sub-store-org/Sub-Store) 与 [Sub-Store-Front-End](https://github.com/sub-store-org/Sub-Store-Front-End)，感谢原作者及所有贡献者
+- 移植架构源自 [Yu9191/sub-store-workers](https://github.com/Yu9191/sub-store-workers)
+- QuickJS WASM Script Operator 适配贡献者：`0xPoker`
 
 ## 许可证
 
-GPL V3
+[GPL-3.0](LICENSE)
