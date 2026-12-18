@@ -350,6 +350,37 @@ jobs:
           git commit -m "chore: sync upstream to ${{ steps.upstream.outputs.version }} [skip ci]" || exit 0
           git push
 
+      - name: Telegram notify success
+        if: steps.check.outputs.needed == 'true' && success()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -n "$TG_BOT_TOKEN" ] && [ -n "$TG_CHAT_ID" ]; then
+            TEXT="✅ Sub-Store Workers 已同步至 v${UPSTREAM_VERSION}\n运行记录: ${RUN_URL}"
+            curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+              -H "Content-Type: application/json" \
+              -d "$(jq -n --arg chat_id "$TG_CHAT_ID" --arg text "$(printf '%b' "$TEXT")" '{chat_id: $chat_id, text: $text, disable_web_page_preview: true}')" >/dev/null
+          fi
+
+      - name: Telegram notify failure
+        if: failure()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -n "$TG_BOT_TOKEN" ] && [ -n "$TG_CHAT_ID" ]; then
+            VER="${UPSTREAM_VERSION:-unknown}"
+            TEXT="❌ Sub-Store Workers 同步失败 (${VER})\n运行记录: ${RUN_URL}"
+            curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+              -H "Content-Type: application/json" \
+              -d "$(jq -n --arg chat_id "$TG_CHAT_ID" --arg text "$(printf '%b' "$TEXT")" '{chat_id: $chat_id, text: $text, disable_web_page_preview: true}')" >/dev/null
+          fi
+
       - name: Bark notify success
         if: steps.check.outputs.needed == 'true' && success() && env.BARK_KEY != ''
         env:

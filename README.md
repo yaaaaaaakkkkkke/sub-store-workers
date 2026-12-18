@@ -365,6 +365,7 @@ cd ../sub-store-workers && git pull && npm run deploy
 | `NO_PAGE` | 否 | 设为 `true` 跳过 Pages 部署（仅部署单 Worker，推荐） |
 | `PAGES_PROJECT_NAME` | 否 | 仅当 `NO_PAGE` 不为 `true` 时生效，如 `sub-store` |
 | `SUB_STORE_FRONTEND_BACKEND_PATH` | 否 | 填写后健康检查会深度校验 `/api/utils/worker-status`（含存储与鉴权状态） |
+| `TG_BOT_TOKEN` / `TG_CHAT_ID` | 否 | Telegram Bot 通知（同步成功/失败推送，可选） |
 | `BARK_KEY` | 否 | Bark 推送 Key，用于同步成功/失败通知 |
 
 #### 3. 手动触发验证
