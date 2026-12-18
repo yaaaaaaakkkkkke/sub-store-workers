@@ -10,6 +10,7 @@
     "test": "mocha \"src/test/**/*.spec.js\" --require ./scripts/register-tests.cjs --recursive",
     "dev": "node scripts/run-wrangler.cjs dev",
     "deploy": "npm run build && node scripts/run-wrangler.cjs deploy",
+    "cleanup:versions": "node scripts/cleanup-versions.cjs",
     "deploy:pages": "npm run build && node -e \"const fs=require('fs');fs.mkdirSync('pages-dist',{recursive:true});fs.copyFileSync('dist/worker.js','pages-dist/_worker.js');fs.copyFileSync('dist/quickjs.wasm','pages-dist/quickjs.wasm')\" && node -e \"const {execFileSync}=require('child_process');const proj=process.env.PAGES_PROJECT_NAME||'sub-store';execFileSync(process.platform==='win32'?'npx.cmd':'npx',['wrangler','pages','deploy','pages-dist','--project-name',proj,'--branch','main'],{stdio:'inherit'})\"",
     "rotate-secret": "powershell -ExecutionPolicy Bypass -File scripts/rotate-secret.ps1",
     "rotate-secret:sh": "bash scripts/rotate-secret.sh",
